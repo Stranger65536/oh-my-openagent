@@ -29,7 +29,7 @@ jobs:
         env:
           WINDOWS_TEST_SHARD: 2/2
         run: |
-          & "$env:GITHUB_WORKSPACE/.github/w3/loop.ps1" -Lane "2a-s${{ matrix.shard }}" -Iterations 4 -TestArgs "--config=bunfig.win2.parallel.windows.toml --parallel ./script ./packages/senpi-task"
+          & "$env:GITHUB_WORKSPACE/.github/w3/loop.ps1" -Lane "2a-s${{ matrix.shard }}" -Iterations 4 -TestArgs "--config=bunfig.win2.parallel.windows.toml --timeout 30000 --parallel ./script ./packages/senpi-task"
       - name: Print failing iteration diagnostics
         if: always()
         shell: pwsh
