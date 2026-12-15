@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3]
+        shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -31,7 +31,7 @@ jobs:
             Start-Job -ArgumentList $lane, $env:GITHUB_WORKSPACE -ScriptBlock {
               param($lane, $ws)
               Set-Location $ws
-              & "$ws/.github/w3/loop.ps1" -Lane $lane -Iterations 18 -TestArgs "script/qa/computer/replay.test.ts"
+              & "$ws/.github/w3/loop.ps1" -Lane $lane -Iterations 25 -TestArgs "script/qa/computer/replay.test.ts"
             }
           }
           $jobs | Wait-Job | Receive-Job
@@ -55,7 +55,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3]
+        shard: [1, 2, 3, 4, 5, 6]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -67,22 +67,10 @@ jobs:
       - run: bun install --frozen-lockfile --ignore-scripts
       - run: bun run script/remove-stale-self-package-tests.ts
       - run: bun run build:senpi-plugin
-      - name: Loop the crash-recovery e2e
+      - name: Run the Senpi worker directory as CI does, three times
         shell: pwsh
         run: |
-          $specs = @(
-            @{ lane = "crash-s${{ matrix.shard }}-validate-a"; iters = 40; args = "./packages/omo-senpi/src/components/memory/worker/run-crash-recovery.e2e.test.ts -t after-validate" },
-            @{ lane = "crash-s${{ matrix.shard }}-validate-b"; iters = 40; args = "./packages/omo-senpi/src/components/memory/worker/run-crash-recovery.e2e.test.ts -t after-validate" },
-            @{ lane = "crash-s${{ matrix.shard }}-whole"; iters = 5; args = "./packages/omo-senpi/src/components/memory/worker/run-crash-recovery.e2e.test.ts" }
-          )
-          $jobs = $specs | ForEach-Object {
-            Start-Job -ArgumentList $_.lane, $_.iters, $_.args, $env:GITHUB_WORKSPACE -ScriptBlock {
-              param($lane, $iters, $testArgs, $ws)
-              Set-Location $ws
-              & "$ws/.github/w3/loop.ps1" -Lane $lane -Iterations $iters -TestArgs $testArgs
-            }
-          }
-          $jobs | Wait-Job | Receive-Job
+          & "$env:GITHUB_WORKSPACE/.github/w3/loop.ps1" -Lane "crash-ci-s${{ matrix.shard }}" -Iterations 3 -TestArgs "./packages/omo-senpi/src/components/memory/worker"
       - name: Print failing iteration diagnostics
         if: always()
         shell: pwsh

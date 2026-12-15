@@ -218,12 +218,10 @@ beforeAll(async () => {
 }, 600_000)
 
 afterAll(async () => {
-  const before = procSnapshot("engine|bun|cargo|rustc|MsMpEng")
   try {
     await rm(dir, { recursive: true, force: true })
   } catch (error) {
     if (process.platform === "win32" && error instanceof Error && "code" in error && error.code === "EBUSY") {
-      console.warn("W3_PROCS_BEFORE_RM", before)
       console.warn("W3_ERROR", JSON.stringify({ message: error.message, path: (error as { path?: string }).path }))
       console.warn("W3_TREE", JSON.stringify(tree(dir)))
       console.warn(

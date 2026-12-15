@@ -11,7 +11,7 @@ import {
   receiptIdentity,
   type MemoryKillPoint,
 } from "@oh-my-opencode/memory-core"
-import { procSnapshot } from "../../../../../../test-support/w3-proc-snapshot"
+import { procSnapshot, procSnapshotAsync, tree } from "../../../../../../test-support/w3-proc-snapshot"
 
 // Every case runs a launcher, a supervisor, a bootstrap and a model child, then an out-of-process
 // reconciliation. Synchronisation is on process exit events and durable files, never on time.
@@ -48,6 +48,7 @@ const pids: number[] = []
 
 afterEach(async () => {
   const survivors = pids.splice(0).filter(isAlive)
+  if (survivors.length > 0) console.warn("W3_SURVIVORS", JSON.stringify(survivors), procSnapshot("."))
   for (const pid of survivors) process.kill(pid, "SIGKILL")
   expect(survivors).toEqual([])
   await Promise.all(
@@ -128,21 +129,35 @@ async function drive(item: Hermetic, args: readonly string[], killPoint?: Memory
     exitedAt = Date.now() - startedAt
     exitStatus = `${code}/${signal}`
   })
-  const probe = setTimeout(() => {
-    console.warn(
-      "W3_DRIVE_STALL",
-      JSON.stringify({ args, killPoint, driverPid: child.pid, exitedAt, exitStatus, stdout, stderr, root: item.root }),
+  const stall = (label: string) => {
+    const ledgerPath = join(item.root, "agent-test")
+    const state = {
+      label,
+      args,
+      killPoint,
+      driverPid: child.pid,
+      exitedAt,
+      exitStatus,
+      at: Date.now() - startedAt,
+      stdout,
+      stderr,
+      files: tree(item.root).filter((path) => path.includes("reflection") && !path.includes(".git")),
+    }
+    void ledgerPath
+    void procSnapshotAsync("bun|git|node|taskkill|cmd|sh").then((procs) =>
+      console.warn(`W3_DRIVE_STALL ${JSON.stringify(state)}\nW3_PROCS ${procs}`),
     )
-    console.warn("W3_PROCS", procSnapshot("bun|git|node|taskkill|cmd|sh|conhost"))
-  }, 25_000)
+  }
+  const probe = setTimeout(() => stall("30s"), 30_000)
+  const probe2 = setTimeout(() => stall("85s"), 85_000)
   child.on("close", () => {
     clearTimeout(probe)
+    clearTimeout(probe2)
     const closedAt = Date.now() - startedAt
     if (closedAt > 20_000) console.warn("W3_DRIVE_CLOSED_LATE", JSON.stringify({ args, killPoint, exitedAt, closedAt }))
   })
   return await new Promise<Exit>((resolve, reject) => {
     const bound = setTimeout(() => {
-      console.warn("W3_PROCS_AT_BOUND", procSnapshot("bun|git|node|taskkill|cmd|sh|conhost"))
       child.kill("SIGKILL")
       reject(new Error(`driver ${args.join(" ")} did not exit\n${stdout}\n${stderr}`))
     }, 100_000)
