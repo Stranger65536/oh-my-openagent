@@ -5,6 +5,7 @@ import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { diagnoseHeldTestRoot } from "../../../test-support/windows-held-root.mts"
 import { isImported, scenarioOverride } from "./replay-case"
+import { procSnapshot, tree } from "../../../test-support/w3-proc-snapshot"
 
 const ROOT = resolve(import.meta.dir, "../../..")
 const DRIVER = join(ROOT, "script/qa/computer/replay.ts")
@@ -217,14 +218,31 @@ beforeAll(async () => {
 }, 600_000)
 
 afterAll(async () => {
+  const before = procSnapshot("engine|bun|cargo|rustc|MsMpEng")
   try {
     await rm(dir, { recursive: true, force: true })
   } catch (error) {
     if (process.platform === "win32" && error instanceof Error && "code" in error && error.code === "EBUSY") {
+      console.warn("W3_PROCS_BEFORE_RM", before)
+      console.warn("W3_ERROR", JSON.stringify({ message: error.message, path: (error as { path?: string }).path }))
+      console.warn("W3_TREE", JSON.stringify(tree(dir)))
       console.warn(
         "REPLAY_HELD_TEST_ROOT",
         JSON.stringify({ root: dir, code: error.code, ...diagnoseHeldTestRoot(dir) }),
       )
+      console.warn("W3_PROCS_AT_FAIL", procSnapshot("."))
+      const started = Date.now()
+      for (let i = 0; i < 120; i++) {
+        await Bun.sleep(250)
+        try {
+          await rm(dir, { recursive: true, force: true })
+          console.warn("W3_RELEASED_AFTER_MS", Date.now() - started)
+          break
+        } catch (again) {
+          if (i % 8 === 0)
+            console.warn("W3_STILL_HELD", Date.now() - started, String(again), JSON.stringify(diagnoseHeldTestRoot(dir)), JSON.stringify(tree(dir)))
+        }
+      }
     }
     throw error
   }

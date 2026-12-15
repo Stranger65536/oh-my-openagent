@@ -11,6 +11,7 @@ import {
   receiptIdentity,
   type MemoryKillPoint,
 } from "@oh-my-opencode/memory-core"
+import { procSnapshot } from "../../../../../../test-support/w3-proc-snapshot"
 
 // Every case runs a launcher, a supervisor, a bootstrap and a model child, then an out-of-process
 // reconciliation. Synchronisation is on process exit events and durable files, never on time.
@@ -120,8 +121,28 @@ async function drive(item: Hermetic, args: readonly string[], killPoint?: Memory
   child.stderr.on("data", (chunk) => {
     stderr += String(chunk)
   })
+  const startedAt = Date.now()
+  let exitedAt: number | undefined
+  let exitStatus = ""
+  child.on("exit", (code, signal) => {
+    exitedAt = Date.now() - startedAt
+    exitStatus = `${code}/${signal}`
+  })
+  const probe = setTimeout(() => {
+    console.warn(
+      "W3_DRIVE_STALL",
+      JSON.stringify({ args, killPoint, driverPid: child.pid, exitedAt, exitStatus, stdout, stderr, root: item.root }),
+    )
+    console.warn("W3_PROCS", procSnapshot("bun|git|node|taskkill|cmd|sh|conhost"))
+  }, 25_000)
+  child.on("close", () => {
+    clearTimeout(probe)
+    const closedAt = Date.now() - startedAt
+    if (closedAt > 20_000) console.warn("W3_DRIVE_CLOSED_LATE", JSON.stringify({ args, killPoint, exitedAt, closedAt }))
+  })
   return await new Promise<Exit>((resolve, reject) => {
     const bound = setTimeout(() => {
+      console.warn("W3_PROCS_AT_BOUND", procSnapshot("bun|git|node|taskkill|cmd|sh|conhost"))
       child.kill("SIGKILL")
       reject(new Error(`driver ${args.join(" ")} did not exit\n${stdout}\n${stderr}`))
     }, 100_000)
