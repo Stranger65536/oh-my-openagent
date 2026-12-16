@@ -58,5 +58,8 @@ export function createToolHookTestHost(native: Info[] = []) {
     registered(name: keyof ToolHooks) {
       return handlers[name].size
     },
+    registeredTransforms() {
+      return transforms.size
+    },
   }
 }

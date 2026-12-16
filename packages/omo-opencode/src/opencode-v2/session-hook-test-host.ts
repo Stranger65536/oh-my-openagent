@@ -9,6 +9,7 @@ export function createSessionHookTestHost(
   const handlers: { [Name in keyof SessionHooks]?: Set<Handler<Name>> } = {
     prompt: new Set(),
     context: new Set(),
+    compaction: new Set(),
   }
   const session = {
     context,

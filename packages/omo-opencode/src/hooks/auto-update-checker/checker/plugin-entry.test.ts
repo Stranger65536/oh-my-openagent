@@ -174,6 +174,89 @@ describe("findPluginEntry", () => {
     expect(result).toBeNull()
   })
 
+  test.each([
+    ["oh-my-openagent", "oh-my-openagent", false, null],
+    ["oh-my-opencode@beta", "oh-my-opencode@beta", false, "beta"],
+    ["oh-my-openagent@^5.1.0", "oh-my-openagent@^5.1.0", false, "^5.1.0"],
+    ["oh-my-openagent@5.1.0", "oh-my-openagent@5.1.0", true, "5.1.0"],
+    [
+      { package: "oh-my-opencode@5.1.0-beta.2+build", options: { fixture: "ignored" } },
+      "oh-my-opencode@5.1.0-beta.2+build",
+      true,
+      "5.1.0-beta.2+build",
+    ],
+  ])("recognizes native entry %j with the existing pin semantics", (native, entry, isPinned, pinnedVersion) => {
+    fs.writeFileSync(configPath, JSON.stringify({ plugins: [native] }))
+
+    expect(runFindPluginEntry(temporaryDirectory)).toEqual({ entry, isPinned, pinnedVersion, configPath })
+  })
+
+  test("ignores native lookalikes, source specifiers, and malformed options before a supported entry", () => {
+    const entry = "oh-my-openagent@5.1.0"
+    fs.writeFileSync(configPath, JSON.stringify({
+      plugins: [
+        "oh-my-openagent-extra@9.0.0",
+        "@example/oh-my-openagent@9.0.0",
+        "oh-my-openagent@https://example.invalid/plugin.tgz",
+        "oh-my-openagent@npm:another-package@9.0.0",
+        "oh-my-openagent@fixture.tgz",
+        "oh-my-openagent@..",
+        { package: "oh-my-openagent@9.0.0", options: [] },
+        { package: entry },
+      ],
+    }))
+
+    expect(runFindPluginEntry(temporaryDirectory)?.entry).toBe(entry)
+  })
+
+  test("keeps legacy entries first within a file and project configs before the user config", () => {
+    const userConfigPath = path.join(process.env.OPENCODE_CONFIG_DIR!, "opencode.json")
+    fs.writeFileSync(userConfigPath, JSON.stringify({ plugin: ["oh-my-opencode@3.0.0"] }))
+    fs.writeFileSync(configPath, JSON.stringify({
+      plugins: ["oh-my-openagent@2.0.0"],
+      plugin: ["oh-my-opencode@1.0.0"],
+    }))
+
+    expect(runFindPluginEntry(temporaryDirectory)?.pinnedVersion).toBe("1.0.0")
+
+    fs.writeFileSync(configPath, JSON.stringify({
+      plugin: ["another-plugin"],
+      plugins: ["oh-my-openagent@2.0.0"],
+    }))
+    expect(runFindPluginEntry(temporaryDirectory)?.pinnedVersion).toBe("2.0.0")
+  })
+
+  test("falls back to the user pin when a legacy tuple precedes a project dist tag", () => {
+    const userConfigPath = path.join(temporaryDirectory, "empty-config", "opencode.json")
+    fs.writeFileSync(userConfigPath, JSON.stringify({ plugin: ["oh-my-opencode@3.0.0"] }))
+    fs.writeFileSync(configPath, JSON.stringify({
+      plugin: [["some-plugin", {}], "oh-my-openagent@beta"],
+    }))
+
+    expect(runFindPluginEntry(temporaryDirectory)).toEqual({
+      entry: "oh-my-opencode@3.0.0",
+      configPath: userConfigPath,
+      isPinned: true,
+      pinnedVersion: "3.0.0",
+    })
+  })
+
+  test("uses the project's native exact pin when a legacy tuple stops the legacy scan", () => {
+    const userConfigPath = path.join(temporaryDirectory, "empty-config", "opencode.json")
+    fs.writeFileSync(userConfigPath, JSON.stringify({ plugin: ["oh-my-opencode@latest"] }))
+    fs.writeFileSync(configPath, JSON.stringify({
+      plugin: [["some-plugin", {}], "oh-my-openagent@beta"],
+      plugins: [{ package: "oh-my-openagent@5.1.0", options: {} }],
+    }))
+
+    expect(runFindPluginEntry(temporaryDirectory)).toEqual({
+      entry: "oh-my-openagent@5.1.0",
+      configPath,
+      isPinned: true,
+      pinnedVersion: "5.1.0",
+    })
+  })
+
   test("reads user config from profile dir even when OPENCODE_CONFIG_DIR changes after import", async () => {
     // #given profile-specific user config after module import
     const profileConfigDir = path.join(temporaryDirectory, "profiles", "today")

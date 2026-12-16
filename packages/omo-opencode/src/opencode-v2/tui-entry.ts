@@ -1,6 +1,7 @@
 import * as Plugin from "@opencode/plugin/tui/plugin"
 
 import { OPENCODE_V2_NOTICE_DURATION_MS, OPENCODE_V2_NOTICE_MESSAGE, OPENCODE_V2_NOTICE_TITLE } from "./startup-notice"
+import { createChildPickerCommand } from "./tui-child-picker"
 import { subscribeToSessionToasts } from "./tui-notifications"
 import { createSideSessionCommands } from "./tui-side-session"
 import { createPanelCommand, registerTuiSlots, OMO_PANEL } from "./tui-view"
@@ -36,8 +37,8 @@ export const opencodeV2Tui = Plugin.define({
     const directory = context.location?.directory ?? context.data.location.default().directory
     const { validatePluginConfig } = await import("../config/validate")
     const sidebarEnabled = validatePluginConfig(directory).config.tui?.sidebar?.enabled !== false
-    let active = true
-    const isActive = () => active
+    const activation = new AbortController()
+    const isActive = () => !activation.signal.aborted
     let routeGeneration = 0
     let observedSessionID: string | undefined
     const stopRouteObserver = context.ui.slot({
@@ -55,6 +56,7 @@ export const opencodeV2Tui = Plugin.define({
     })
     const commands = [
       createPanelCommand(context, isActive),
+      createChildPickerCommand(context, activation.signal, () => routeGeneration),
       ...createSideSessionCommands(context, isActive, () => routeGeneration),
     ]
     // Slash autocomplete has its own input mode and only lists reachable commands.
@@ -66,8 +68,8 @@ export const opencodeV2Tui = Plugin.define({
     ]
 
     return () => {
-      if (!active) return
-      active = false
+      if (!isActive()) return
+      activation.abort()
       for (const dispose of disposers) dispose()
       if (context.ui.panel.current()?.name === OMO_PANEL) context.ui.panel.close()
     }

@@ -1,11 +1,13 @@
 import type { Context, KeymapCommand } from "@opencode/plugin/tui/context"
+import type { MouseEvent } from "@opentui/core"
 
+import { OMO_CHILD_PICKER } from "./tui-child-picker"
 import { sideParentID } from "./tui-side-session"
 
 export const OMO_PANEL = "omo-session"
 
 export function registerTuiSlots(
-  { data, ui }: Context,
+  { data, keymap, ui }: Context,
   { createElement, insert, setProp }: typeof import("@opentui/solid"),
   sidebarEnabled: boolean,
 ): Array<() => void> {
@@ -24,6 +26,17 @@ export function registerTuiSlots(
     insert(box, text(() => nativeJobs(sessionID())))
     insert(box, text("OmO jobs and goals: unavailable"))
     if (panel) {
+      const children = text("/omo-children")
+      setProp(children, "onMouseUp", (event: MouseEvent) => {
+        if (event.button !== 0) return
+        const currentPanel = ui.panel.current()
+        const route = ui.router.current()
+        if (route.type === "session" && route.sessionID === sessionID() &&
+          currentPanel?.name === OMO_PANEL && currentPanel.sessionID === route.sessionID) {
+          keymap.dispatch(OMO_CHILD_PICKER)
+        }
+      })
+      insert(box, children)
       insert(box, text(() => sideParentID(data.session.get(sessionID()))
         ? "/omo-side-back: return to parent"
         : "/omo-side: open a standalone side session"))

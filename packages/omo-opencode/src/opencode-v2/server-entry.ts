@@ -3,9 +3,11 @@ import * as Plugin from "@opencode/plugin/promise/plugin"
 import { log } from "../shared/logger"
 import { registerJsonErrorRecovery } from "./json-error-recovery"
 import { registerKeywordHooks } from "./keyword-hooks"
+import { registerMcpDefaults } from "./mcp-defaults"
 import { readRosterConfig, registerAgents } from "./register-agents"
 import { registerSearchCompatibility } from "./search-compatibility"
 import { OPENCODE_V2_NOTICE_MESSAGE } from "./startup-notice"
+import { registerToolOutputTruncation } from "./tool-output-truncation"
 import { registerWriteExistingFileGuard } from "./write-existing-file-guard"
 
 export const opencodeV2Server = Plugin.define({
@@ -25,6 +27,8 @@ export const opencodeV2Server = Plugin.define({
       if (errors.length > 0) throw new AggregateError(errors, "OpenCode 2 preview cleanup failed")
     }
     try {
+      const cleanupTruncation = await registerToolOutputTruncation(context, hookConfig)
+      if (cleanupTruncation) cleanups.push(cleanupTruncation)
       const cleanupJsonErrorRecovery = await registerJsonErrorRecovery(context, hookConfig)
       if (cleanupJsonErrorRecovery) cleanups.push(cleanupJsonErrorRecovery)
       const cleanupWriteGuard = await registerWriteExistingFileGuard(context, hookConfig)
@@ -33,6 +37,8 @@ export const opencodeV2Server = Plugin.define({
       if (cleanupKeywordHooks) cleanups.push(cleanupKeywordHooks)
       const cleanupSearch = await registerSearchCompatibility(context, hookConfig)
       if (cleanupSearch) cleanups.push(cleanupSearch)
+      const cleanupMcp = await registerMcpDefaults(context, hookConfig)
+      if (cleanupMcp) cleanups.push(cleanupMcp)
       log(
         config
           ? "[opencode-v2] preview loaded; most OmO tools and workflow hooks are unavailable"

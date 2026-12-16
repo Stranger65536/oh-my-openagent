@@ -6,6 +6,7 @@ import { Agent, Model, Provider, type Plugin } from "@opencode/plugin"
 import type { AgentEditor } from "@opencode/plugin/promise/agent"
 import { CallID, type Info, type ToolHooks } from "@opencode/plugin/promise/tool"
 import { JSON_ERROR_REMINDER } from "../hooks/json-error-recovery"
+import { createMcpTestHost } from "./mcp-test-host"
 import { opencodeV2Server } from "./server-entry"
 import { createSessionHookTestHost } from "./session-hook-test-host"
 import { createToolHookTestHost } from "./tool-hook-test-host"
@@ -83,8 +84,10 @@ function createHost(directory: string, models = [availableModel], defaultAgent =
     },
     tool: tools.tool,
     session: createSessionHookTestHost().session,
+    mcp: createMcpTestHost().mcp,
     event: {
-      async *subscribe({ signal }: { signal: AbortSignal }) {
+      async *subscribe({ signal, types }: { signal: AbortSignal; types: string[] }) {
+        if (!types.includes("config.updated")) return
         while (!signal.aborted) {
           const pending = Promise.withResolvers<{ type: string; location: { directory: string } } | undefined>()
           const abort = () => pending.resolve(undefined)
@@ -103,9 +106,9 @@ function createHost(directory: string, models = [availableModel], defaultAgent =
     tools,
     get: (id: string) => roster.find((agent) => agent.id === id),
     defaultAgent: () => defaultAgent,
-    async finishTool(text: string) {
+    async finishTool(text: string, tool = "edit") {
       const event: Extract<AfterEvent, { status: "completed" }> = {
-        tool: "edit",
+        tool,
         codemode: false,
         agent: Agent.ID.make("build"),
         sessionID: "session-fixture" as AfterEvent["sessionID"],
@@ -436,6 +439,69 @@ describe("OpenCode 2 preview tool hook", () => {
     } finally {
       await cleanup?.()
     }
+  })
+
+  test.each([
+    { label: "enabled", experimentalV2: true, disabledHooks: [], active: true },
+    { label: "disabled", experimentalV2: true, disabledHooks: ["tool-output-truncator"], active: false },
+    { label: "invalid config", experimentalV2: true, disabledHooks: "invalid", active: false },
+    { label: "preview off", experimentalV2: false, disabledHooks: [], active: false },
+  ])("shortens completed grep results only while the preview hook is active: $label", async (options) => {
+    // given
+    const fixture = project()
+    writeFileSync(fixture.configFile, JSON.stringify({ "[opencode]": { disabled_hooks: options.disabledHooks } }))
+    const host = createHost(fixture.directory)
+    const text = "line\n".repeat(45_000)
+
+    // when
+    const cleanup = await opencodeV2Server.setup({ ...host.ctx, options: { experimentalV2: options.experimentalV2 } })
+    try {
+      // then
+      const content = await host.finishTool(text, "grep")
+      const first = content?.[0]
+      expect(typeof first === "object" && first.type === "text" && first.text.length < text.length).toBe(options.active)
+      if (!options.active) expect(content).toEqual([{ type: "text", text }])
+    } finally {
+      await cleanup?.()
+    }
+    expect(await host.finishTool(text, "grep")).toEqual([{ type: "text", text }])
+  })
+
+  test("rolls back earlier hooks and transforms when the final MCP registration fails", async () => {
+    // given
+    const fixture = project()
+    writeFileSync(fixture.configFile, JSON.stringify({ "[opencode]": {} }))
+    const host = createHost(fixture.directory)
+    const failure = new Error("MCP defaults registration failed")
+    const text = "line\n".repeat(45_000)
+    let shortened = false
+    let toolTransforms = 0
+    let toolHooks = 0
+
+    // when
+    const setup = Promise.resolve(opencodeV2Server.setup({
+      ...host.ctx,
+      mcp: {
+        ...host.ctx.mcp,
+        async transform() {
+          toolTransforms = host.tools.registeredTransforms()
+          toolHooks = host.tools.registered("execute.after")
+          const first = (await host.finishTool(text, "grep"))?.[0]
+          shortened = typeof first === "object" && first.type === "text" && first.text.length < text.length
+          throw failure
+        },
+      },
+    }))
+
+    // then
+    await expect(setup).rejects.toBe(failure)
+    expect(shortened).toBe(true)
+    expect(toolTransforms).toBe(2)
+    expect(toolHooks).toBeGreaterThan(0)
+    expect(host.tools.registeredTransforms()).toBe(0)
+    expect(host.tools.registered("execute.before")).toBe(0)
+    expect(host.tools.registered("execute.after")).toBe(0)
+    expect(await host.finishTool(text, "grep")).toEqual([{ type: "text", text }])
   })
 
   test("rolls back the agent roster when tool hook registration fails", async () => {

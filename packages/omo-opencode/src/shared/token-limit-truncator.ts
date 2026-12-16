@@ -1,6 +1,7 @@
 import type { TruncationResult } from "./dynamic-truncator-types"
 
-const CHARS_PER_TOKEN_ESTIMATE = 4
+export const CHARS_PER_TOKEN_ESTIMATE = 4
+export const CONTEXT_WINDOW_TRUNCATION_NOTICE = /\n\n\[(?:Output|Content|\d+ more lines) truncated due to context window limit\]$/
 
 function estimateTokens(text: string): number {
   return Math.ceil(text.length / CHARS_PER_TOKEN_ESTIMATE)

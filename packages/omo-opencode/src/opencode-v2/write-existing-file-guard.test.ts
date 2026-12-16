@@ -2,19 +2,45 @@ import { describe, expect, onTestFinished, test } from "bun:test"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
-import { Agent, type Plugin } from "@opencode/plugin"
+import { Agent, Command, type Plugin } from "@opencode/plugin"
 import { CallID, Error as ToolError, type Result, type ToolHooks } from "@opencode/plugin/promise/tool"
+import { z } from "zod"
+import { createMcpTestHost } from "./mcp-test-host"
 import { opencodeV2Server } from "./server-entry"
 import { createSessionHookTestHost } from "./session-hook-test-host"
 import { createToolHookTestHost } from "./tool-hook-test-host"
+import { registerWriteExistingFileGuard } from "./write-existing-file-guard"
 
 type BeforeEvent = ToolHooks["execute.before"]
 const blocked = "File already exists. Use edit tool instead."
 const nativeDenied = "Native path permission denied"
 const original = "\ufefffirst line\r\n第二行\r\n"
+const stockInput = Command.Info.mapFields(({ name }) => ({
+  path: name.annotate({ description: "Path to the file to write to" }),
+  content: name.annotate({ description: "Content to write to the file" }),
+}))
+const stockWrite = {
+  name: "write",
+  description: "Write fixture",
+  options: { codemode: false, permission: "edit" } as const,
+  input: stockInput,
+  async execute(input: { path: string; content: string }): Promise<Result> {
+    if ("overwrite" in input) throw new Error("Native schema rejected input")
+    mkdirSync(dirname(input.path), { recursive: true })
+    writeFileSync(input.path, input.content)
+    return { output: "Wrote file successfully" }
+  },
+}
 
 async function fixture(
-  options: { experimentalV2?: boolean; disabledHooks?: unknown; sandbox?: boolean; subdirectory?: string } = {},
+  options: {
+    experimentalV2?: boolean
+    disabledHooks?: unknown
+    sandbox?: boolean
+    subdirectory?: string
+    version?: string
+    earlierWriteInput?: z.ZodType
+  } = {},
 ) {
   const parent = mkdtempSync(join(tmpdir(), "omo-v2-write-guard-"))
   const project = join(parent, "project")
@@ -28,13 +54,22 @@ async function fixture(
       "[opencode]": { disabled_hooks: options.disabledHooks ?? [] },
     }),
   )
-  const tools = createToolHookTestHost()
+  const tools = createToolHookTestHost([stockWrite])
+  const earlierWriteInput = options.earlierWriteInput
+  if (earlierWriteInput) {
+    await tools.tool.transform((editor) => {
+      editor.update("write", (tool) => {
+        tool.input = earlierWriteInput
+      })
+    })
+  }
   const context = {
-    app: { version: "2.5.1" },
+    app: { version: options.version ?? "2.5.1" },
     options: { experimentalV2: options.experimentalV2 ?? true },
     location: { directory, ...(options.sandbox ? { workspaceID: "wrk_fixture" } : {}) },
     tool: tools.tool,
     session: createSessionHookTestHost().session,
+    mcp: createMcpTestHost().mcp,
     agent: {
       async transform() {
         return { async dispose() {} }
@@ -59,6 +94,7 @@ async function fixture(
     await cleanup?.()
   })
   let call = 0
+  const writeTool = () => tools.snapshot().get("write")!
 
   async function execute(
     tool: string,
@@ -66,9 +102,14 @@ async function fixture(
     session = "session-a",
     native?: (path: string) => Result | Promise<Result>,
   ) {
+    let decoded: unknown = input
+    if (tool === "write") {
+      const schema = writeTool().input
+      decoded = schema === stockInput ? stockInput.make(input) : (schema as z.ZodType).parse(input)
+    }
     const event: BeforeEvent = {
       tool,
-      input,
+      input: decoded,
       codemode: false,
       agent: Agent.ID.make("build"),
       sessionID: session as BeforeEvent["sessionID"],
@@ -91,9 +132,7 @@ async function fixture(
         }
       } else {
         if (typeof args.content !== "string") throw new Error("Native schema rejected input")
-        mkdirSync(dirname(path), { recursive: true })
-        writeFileSync(path, args.content)
-        result = { output: "Wrote file successfully" }
+        result = await stockWrite.execute({ ...args, path, content: args.content })
       }
     } catch (error) {
       const reported = new ToolError({ message: error instanceof Error ? error.message : String(error), error })
@@ -112,10 +151,38 @@ async function fixture(
   }
   const read = (path: string, session?: string) => execute("read", { path }, session)
   const write = (path: string, content: string, session?: string) => execute("write", { path, content }, session)
-  return { cleanup, directory, execute, read, seed, tools, write }
+  return { cleanup, directory, execute, read, seed, tools, write, writeTool }
 }
 
 describe("OpenCode 2 preview write-existing-file guard", () => {
+  test("#when the stock Write schema is transformed #then it keeps the model-facing fields and native executor", async () => {
+    const host = await fixture()
+    const tool = host.writeTool()
+    const schema = tool.input as z.ZodType
+    const json = z.toJSONSchema(schema)
+
+    expect(Object.keys(json.properties ?? {})).toEqual(["path", "content"])
+    expect(json.required).toEqual(["path", "content"])
+    expect(schema.safeParse({ path: "file", content: 42, overwrite: true }).success).toBe(false)
+    expect(schema.safeParse({ content: "replacement", overwrite: true }).success).toBe(false)
+    expect(tool.execute).toBe(stockWrite.execute)
+    expect(tool.options?.permission).toBe("edit")
+    expect(schema.parse({ path: "file", content: "replacement", overwrite: true })).toHaveProperty("overwrite", true)
+  })
+
+  test("#given an earlier transform requires a reason #then preview preserves its schema and validation", async () => {
+    const earlierWriteInput = z.object({ path: z.string(), content: z.string(), reason: z.string().min(1) })
+    const host = await fixture({ earlierWriteInput })
+    const input = { path: "new.txt", content: "replacement" }
+
+    const schema = host.writeTool().input as z.ZodType
+    expect(z.toJSONSchema(schema).required).toEqual(["path", "content", "reason"])
+    await expect(host.execute("write", input)).rejects.toThrow("reason")
+    expect(existsSync(join(host.directory, input.path))).toBe(false)
+    await host.execute("write", { ...input, reason: "Replace stale content" })
+    expect(readFileSync(join(host.directory, input.path), "utf8")).toBe(input.content)
+  })
+
   test("#given an unread file #when Write tries to overwrite it #then the exact denial preserves every byte", async () => {
     const host = await fixture()
     const file = host.seed("existing.txt")
@@ -155,6 +222,17 @@ describe("OpenCode 2 preview write-existing-file guard", () => {
       await host.execute("write", input)
       expect(readFileSync(file, "utf8")).toBe("replacement")
       expect(input.overwrite).toBe(overwrite)
+    },
+  )
+
+  test.each([false, "false"])(
+    "#given overwrite=%p #when Write targets an unread file #then the guard preserves its bytes",
+    async (overwrite) => {
+      const host = await fixture()
+      const file = host.seed("existing.txt")
+
+      await expect(host.execute("write", { path: file, content: "replacement", overwrite })).rejects.toThrow(blocked)
+      expect(readFileSync(file)).toEqual(Buffer.from(original))
     },
   )
 
@@ -320,16 +398,34 @@ describe("OpenCode 2 preview write-existing-file guard", () => {
     { label: "invalid config", experimentalV2: true, disabledHooks: "write-existing-file-guard", active: false },
     { label: "preview off", experimentalV2: false, disabledHooks: [], active: false },
     { label: "non-local workspace", experimentalV2: true, disabledHooks: [], sandbox: true, active: false },
+    { label: "other host version", experimentalV2: true, disabledHooks: [], version: "2.5.2", active: true },
   ])("#when $label #then preview setup and cleanup respect the hook gate", async ({ active, ...options }) => {
     const host = await fixture(options)
     const file = host.seed("existing.txt")
+    const transformed = active && !options.version
+    expect(host.writeTool().input === stockInput).toBe(!transformed)
     if (active) await expect(host.write(file, "before cleanup")).rejects.toThrow(blocked)
     else await host.write(file, "before cleanup")
 
     await host.cleanup?.()
+    expect(host.writeTool().input).toBe(stockInput)
     expect(host.tools.registered("execute.before")).toBe(0)
     expect(host.tools.registered("execute.after")).toBe(0)
     await host.write(file, "after cleanup")
     expect(readFileSync(file, "utf8")).toBe("after cleanup")
+  })
+
+  test("#when stock rejects registration of the Write transform #then neither execution hook remains installed", async () => {
+    const tools = createToolHookTestHost()
+    const error = new Error("Unable to register Write transform")
+    const ctx = {
+      app: { version: "2.5.1" },
+      location: { directory: process.cwd() },
+      tool: { ...tools.tool, async transform() { throw error } },
+    } as Plugin.Context
+
+    await expect(registerWriteExistingFileGuard(ctx, {})).rejects.toBe(error)
+    expect(tools.registered("execute.before")).toBe(0)
+    expect(tools.registered("execute.after")).toBe(0)
   })
 })
