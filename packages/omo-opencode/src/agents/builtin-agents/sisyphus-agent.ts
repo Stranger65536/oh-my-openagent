@@ -26,6 +26,7 @@ export function maybeCreateSisyphusConfig(input: {
   userCategories?: CategoriesConfig
   useTaskSystem: boolean
   disableOmoEnv?: boolean
+  trackRuntimePrompt?: boolean
 }): AgentConfig | undefined {
   const {
     disabledAgents,
@@ -110,6 +111,7 @@ export function maybeCreateSisyphusConfig(input: {
   // The body above is baked from the *configured* model. If the user switches to
   // a different model in the TUI, the system-transform hook rebuilds the
   // prompt for the runtime model using this captured pipeline (issue #5297/#5316/#6966).
+  if (input.trackRuntimePrompt === false) return sisyphusConfig
   setSisyphusRuntimePromptContext({
     configuredModel: sisyphusModel,
     bakedPrompt: sisyphusConfig.prompt ?? "",

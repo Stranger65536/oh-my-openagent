@@ -31,7 +31,10 @@ describe("config check", () => {
       expect(Array.isArray(result.issues)).toBe(true)
     })
 
-    it("#given a user config with one invalid value #when running the config check #then it warns once, naming the file and the dotted key", async () => {
+    it.each([
+      ["1.19.3", false],
+      ["2.5.1", true],
+    ] as const)("reports the effect of a pruned config value on OpenCode %s", async (hostVersion, rosterRejected) => {
       const originalHome = process.env.HOME
       const originalCwd = process.cwd()
       const testRootDir = join(
@@ -53,7 +56,7 @@ describe("config check", () => {
         process.chdir(projectDir)
 
         //#when running the consolidated config check
-        const result = await config.checkConfig()
+        const result = await config.checkConfig(hostVersion)
 
         //#then the file still counts as loaded and the ignored key is one warning
         expect(result.status).toBe("warn")
@@ -61,6 +64,7 @@ describe("config check", () => {
         expect(ignored.map((issue) => [issue.severity, issue.title])).toEqual([
           ["warning", "config: ~/.omo/omo.jsonc: task.host_engine_policy ignored (invalid value)"],
         ])
+        expect(result.issues.some((issue) => issue.affects?.includes("agent roster"))).toBe(rosterRejected)
       } finally {
         process.chdir(originalCwd)
         rmSync(testRootDir, { recursive: true, force: true })

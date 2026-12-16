@@ -1,0 +1,18 @@
+# Stock OpenCode 2.5.1 loopback registry rehearsal
+
+**Passed on Windows x64.** Both public package names resolved the reviewed 5.1.121 payload and its Windows launcher by ordinary versioned name. Stock OpenCode 2.5.1 loaded both names from fresh isolated profiles, and the wrapper rollback to 5.1.120 and return preserved all three prior fixture sessions.
+
+## What was tested
+
+- [Package-manager lanes](../../../../opencode-v2-pack-candidate-pinned/.omo/evidence/20261216-opencode-v2-registry-install/report.md): npm 11.19.1 and pinned Bun 1.4.4, both aliases, optional dependencies enabled, no file dependencies or overrides. Verified the requested archives, installed server and TUI imports, and CLI launch through the exact Windows x64 platform package.
+- npm automatically ran the payload `postinstall` through both aliases and removed two synthetic cache entries while preserving an unrelated sentinel. Bun blocked the hook under its default trust policy; both separate fresh consumers with native `trustedDependencies` ran it during install and produced the same cache changes. Stock OpenCode's [own package installer](https://github.com/anomalyco/opencode/blob/d98c6c183c72d0f9aa66108721b2a27c04936df2/packages/util/src/npm.ts#L268-L295) explicitly sets `ignoreScripts: true`.
+- [Stock host evidence](../20261216-opencode-v2-registry-stock-host/registry-host-1797371984629.json): the actual Windows stock 2.5.1 binary loaded both versioned registry names without plugin path substitution. The loaded server, installed TUI entry and wrapper's forwarded payload matched the archived bytes and stock lockfile integrity. The opt-in controls selected Sisyphus with the fixture's project model; absent and explicit `false` rejected Sisyphus with zero model calls. ConPTY saw the package notice and picked Sisyphus on opt-in, and found no picker result when the opt-in was absent.
+- Switching the wrapper version to 5.1.120 kept the same isolated database, retained the three prior records, and rejected Sisyphus with zero model calls. Returning to the reviewed 5.1.121 kept those records and restored a successful Sisyphus turn. The fixture's config hashes returned to their original values.
+
+## Provenance and boundaries
+
+`archive-inputs.json` records all six exact archives. The rollback payload server matched the SHA-256 already tested in the archive rehearsal. The [registry request trace](stock-host-2026-12-15T21-57-35.467Z.json) independently confirms eight local archive GETs across the two preview profiles and rollback, covering both names, both versions, and both Windows launcher versions. Every selected archive hash matched `archive-inputs.json`. `verified-stock-summary.json` links the behavioral results to those downloads.
+
+The registry and synthetic provider bound to loopback. The fixture kept registry, OpenCode state, package caches and profiles isolated. The real database counts stayed at one V1 and 209 V2 entries, and the real config and service hashes matched. Disposable profiles and both loopback listeners were cleaned up. Only synthetic marker results, counts, hashes and sanitized package routes were retained; no credentials, provider request bodies or live database rows were recorded.
+
+Run `node .omo/evidence/20261216-opencode-v2-registry-rehearsal/run-stock-host.mjs` from the roster worktree to replay the stock lane, after staging the verified archives with `verify-archives.mjs`. The passing receipt is Windows-only, and dependency ranges of ordinary public dependencies can resolve differently in a later replay. The test does not publish anything or qualify a public fork release.

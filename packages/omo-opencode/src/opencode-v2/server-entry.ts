@@ -1,13 +1,45 @@
 import * as Plugin from "@opencode/plugin/promise/plugin"
 
 import { log } from "../shared/logger"
+import { registerJsonErrorRecovery } from "./json-error-recovery"
+import { readRosterConfig, registerAgents } from "./register-agents"
 import { OPENCODE_V2_NOTICE_MESSAGE } from "./startup-notice"
+import { registerWriteExistingFileGuard } from "./write-existing-file-guard"
 
-// OpenCode 2 entry point. It only registers the plugin so OpenCode 2 loads it; the V1 `server`
-// export next to it keeps running the full plugin on OpenCode 1.x.
 export const opencodeV2Server = Plugin.define({
   id: "oh-my-openagent",
-  setup: () => {
-    log("[opencode-v2] loaded without the V1 runtime", { notice: OPENCODE_V2_NOTICE_MESSAGE })
+  setup: async (context) => {
+    if (context.options?.experimentalV2 !== true) {
+      log("[opencode-v2] loaded without the V1 runtime", { notice: OPENCODE_V2_NOTICE_MESSAGE })
+      return
+    }
+
+    const { config, valid } = readRosterConfig(context.location.directory)
+    const hookConfig = valid ? config : undefined
+    const cleanups: Plugin.Cleanup[] = [await registerAgents(context, config)]
+    const cleanup = async () => {
+      const results = await Promise.allSettled(cleanups.map(async (dispose) => dispose()))
+      const errors = results.flatMap((result) => (result.status === "rejected" ? [result.reason] : []))
+      if (errors.length > 0) throw new AggregateError(errors, "OpenCode 2 preview cleanup failed")
+    }
+    try {
+      const cleanupJsonErrorRecovery = await registerJsonErrorRecovery(context, hookConfig)
+      if (cleanupJsonErrorRecovery) cleanups.push(cleanupJsonErrorRecovery)
+      const cleanupWriteGuard = await registerWriteExistingFileGuard(context, hookConfig)
+      if (cleanupWriteGuard) cleanups.push(cleanupWriteGuard)
+      log(
+        config
+          ? "[opencode-v2] roster preview loaded; OmO tools and workflow hooks are unavailable"
+          : "[opencode-v2] roster preview waiting for a valid OmO config",
+      )
+      return cleanup
+    } catch (error) {
+      try {
+        await cleanup()
+      } catch (cleanupError) {
+        throw new AggregateError([error, cleanupError], "OpenCode 2 preview setup and cleanup failed")
+      }
+      throw error
+    }
   },
 })

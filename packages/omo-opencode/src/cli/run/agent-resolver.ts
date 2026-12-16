@@ -62,18 +62,19 @@ export const resolveRunAgent = (
     }
 
   if (isAgentDisabled(resolved.configKey, pluginConfig)) {
+    const log = options.json ? console.error : console.log
     const fallback = pickFallbackAgent(pluginConfig)
     const fallbackDisplayName = getAgentDisplayName(fallback)
     const fallbackDisabled = isAgentDisabled(fallback, pluginConfig)
     if (fallbackDisabled) {
-      console.log(
+      log(
         pc.yellow(
           `Requested agent "${resolved.resolvedName}" is disabled and no enabled core agent was found. Proceeding with "${fallbackDisplayName}".`,
         ),
       )
       return fallback
     }
-    console.log(
+    log(
       pc.yellow(`Requested agent "${resolved.resolvedName}" is disabled. Falling back to "${fallbackDisplayName}".`),
     )
     return fallback

@@ -1,4 +1,5 @@
 import type { OpencodeClient } from "@opencode-ai/sdk"
+import type { V2RunClient } from "./v2-http"
 export type { OpencodeClient }
 
 export interface RunOptions {
@@ -16,8 +17,8 @@ export interface RunOptions {
 }
 
 export interface ServerConnection {
-  client: OpencodeClient
-  cleanup: () => void
+  client: OpencodeClient | V2RunClient
+  cleanup: () => void | Promise<void>
 }
 
 export interface RunResult {

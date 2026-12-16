@@ -1,6 +1,6 @@
 import { delimiter, dirname, posix, win32 } from "node:path"
 import { bunWhich } from "../../shared/bun-which-shim"
-import { spawnWithWindowsHide } from "../../shared/spawn-with-windows-hide"
+import { spawnOwnedOpencode, terminateOpencodeTree } from "./opencode-process"
 
 const OPENCODE_COMMANDS = ["opencode", "opencode-desktop"] as const
 const WINDOWS_SUFFIXES = ["", ".exe", ".cmd", ".bat", ".ps1"] as const
@@ -46,36 +46,51 @@ export function collectCandidateBinaryPaths(
   return candidates
 }
 
-export async function canExecuteBinary(
-  binaryPath: string,
-  spawn: typeof spawnWithWindowsHide = spawnWithWindowsHide,
-): Promise<boolean> {
+export interface WorkingOpencodeBinary {
+  path: string
+  version: string
+}
+
+async function probeVersion(binaryPath: string, signal?: AbortSignal): Promise<string | undefined> {
+  signal?.throwIfAborted()
+  const child = spawnOwnedOpencode(binaryPath, ["--version"], { stdout: "pipe", stderr: "ignore" })
+  const completed = Promise.all([child.exited, new Response(child.stdout).text()]).catch(() => undefined)
+  const aborted = Promise.withResolvers<undefined>()
+  const interrupt = () => aborted.resolve(undefined)
+  signal?.addEventListener("abort", interrupt, { once: true })
   try {
-    const proc = spawn([binaryPath, "--version"], {
-      stdout: "pipe",
-      stderr: "pipe",
-    })
-    await proc.exited
-    return proc.exitCode === 0
-  } catch (error) {
-    if (error instanceof Error) return false
-    return false
+    const result = await Promise.race([completed, aborted.promise])
+    if (signal?.aborted) {
+      if (child.pid !== undefined) {
+        await terminateOpencodeTree(child.pid)
+        await child.exited
+      }
+      signal.throwIfAborted()
+    }
+    if (result?.[0] === 0) return result[1].trim().replace(/^opencode v/, "")
+  } finally {
+    signal?.removeEventListener("abort", interrupt)
   }
+}
+
+interface BinarySearchOptions {
+  signal?: AbortSignal
+  probe?: typeof probeVersion
+  which?: Parameters<typeof collectCandidateBinaryPaths>[1]
+  platform?: NodeJS.Platform
 }
 
 export async function findWorkingOpencodeBinary(
   pathEnv: string | undefined = process.env.PATH,
-  probe: (binaryPath: string) => Promise<boolean> = canExecuteBinary,
-  which: (command: string) => string | null | undefined = bunWhich,
-  platform: NodeJS.Platform = process.platform,
-): Promise<string | null> {
+  { signal, probe = probeVersion, which = bunWhich, platform = process.platform }: BinarySearchOptions = {},
+): Promise<WorkingOpencodeBinary | undefined> {
+  signal?.throwIfAborted()
   const candidates = collectCandidateBinaryPaths(pathEnv, which, platform)
   for (const candidate of candidates) {
-    if (await probe(candidate)) {
-      return candidate
-    }
+    const version = await probe(candidate, signal)
+    signal?.throwIfAborted()
+    if (version !== undefined) return { path: candidate, version }
   }
-  return null
 }
 
 export function buildPathWithBinaryFirst(pathEnv: string | undefined, binaryPath: string): string {
@@ -85,19 +100,21 @@ export function buildPathWithBinaryFirst(pathEnv: string | undefined, binaryPath
 }
 
 export async function withWorkingOpencodePath<T>(
-  startServer: () => Promise<T>,
-  finder: (pathEnv: string | undefined) => Promise<string | null> = findWorkingOpencodeBinary,
+  startServer: (binary?: WorkingOpencodeBinary) => Promise<T>,
+  signal?: AbortSignal,
+  finder = findWorkingOpencodeBinary,
 ): Promise<T> {
   const originalPath = process.env.PATH
-  const binaryPath = await finder(originalPath)
+  const binary = await finder(originalPath, { signal })
+  signal?.throwIfAborted()
 
-  if (!binaryPath) {
+  if (!binary) {
     return startServer()
   }
 
-  process.env.PATH = buildPathWithBinaryFirst(originalPath, binaryPath)
+  process.env.PATH = buildPathWithBinaryFirst(originalPath, binary.path)
   try {
-    return await startServer()
+    return await startServer(binary)
   } finally {
     process.env.PATH = originalPath
   }

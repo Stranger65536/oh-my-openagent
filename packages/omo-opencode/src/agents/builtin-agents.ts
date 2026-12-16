@@ -69,17 +69,20 @@ export async function createBuiltinAgents(
   useTaskSystem = false,
   disableOmoEnv = false,
   teamModeEnabled = false,
+  catalog?: Set<string>,
 ): Promise<Record<string, AgentConfig>> {
-  const connectedProviders = readConnectedProvidersCache()
+  const connectedProviders = catalog ? undefined : readConnectedProvidersCache()
   const providerModelsConnected = connectedProviders ? (readProviderModelsCache()?.connected ?? []) : []
   const mergedConnectedProviders = Array.from(new Set([...(connectedProviders ?? []), ...providerModelsConnected]))
   // IMPORTANT: Do NOT call OpenCode client APIs during plugin initialization.
   // This function is called from config handler, and calling client API causes deadlock.
   // See: https://github.com/code-yeongyu/oh-my-openagent/issues/1301
-  const availableModels = await fetchAvailableModels(undefined, {
-    connectedProviders: mergedConnectedProviders.length > 0 ? mergedConnectedProviders : undefined,
-  })
-  const isFirstRunNoCache = availableModels.size === 0 && mergedConnectedProviders.length === 0
+  const availableModels =
+    catalog ??
+    (await fetchAvailableModels(undefined, {
+      connectedProviders: mergedConnectedProviders.length > 0 ? mergedConnectedProviders : undefined,
+    }))
+  const isFirstRunNoCache = !catalog && availableModels.size === 0 && mergedConnectedProviders.length === 0
 
   const result: Record<string, AgentConfig> = {}
 
@@ -130,6 +133,7 @@ export async function createBuiltinAgents(
     userCategories: categories,
     useTaskSystem,
     disableOmoEnv,
+    trackRuntimePrompt: !catalog,
   })
   if (sisyphusConfig) {
     result["sisyphus"] = sisyphusConfig

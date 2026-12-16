@@ -79,14 +79,14 @@ function getLoadedPackageName(installedPackagePath: string): string {
     : PUBLISHED_PACKAGE_NAME
 }
 
-export async function gatherSystemInfo(deps: SystemCheckDeps = defaultDeps): Promise<SystemInfo> {
-  const [binaryInfo, pluginInfo] = await Promise.all([deps.findOpenCodeBinary(), Promise.resolve(deps.getPluginInfo())])
-  const loadedInfo = deps.getLoadedPluginVersion()
-
+async function gatherSystemState(deps: SystemCheckDeps) {
+  const binaryInfo = await deps.findOpenCodeBinary()
   const opencodeVersion = binaryInfo ? await deps.getOpenCodeVersion(binaryInfo.path) : null
+  const pluginInfo = deps.getPluginInfo(opencodeVersion)
+  const loadedInfo = deps.getLoadedPluginVersion()
   const pluginVersion = pluginInfo.pinnedVersion ?? loadedInfo.expectedVersion ?? loadedInfo.loadedVersion
 
-  return {
+  const systemInfo: SystemInfo = {
     opencodeVersion,
     opencodePath: binaryInfo?.path ?? null,
     pluginVersion,
@@ -96,11 +96,15 @@ export async function gatherSystemInfo(deps: SystemCheckDeps = defaultDeps): Pro
     configValid: isConfigValid(pluginInfo.configPath, deps),
     isLocalDev: pluginInfo.isLocalDev,
   }
+  return { systemInfo, pluginInfo, loadedInfo }
+}
+
+export async function gatherSystemInfo(deps: SystemCheckDeps = defaultDeps): Promise<SystemInfo> {
+  return (await gatherSystemState(deps)).systemInfo
 }
 
 export async function checkSystem(deps: SystemCheckDeps = defaultDeps): Promise<CheckResult> {
-  const [systemInfo, pluginInfo] = await Promise.all([gatherSystemInfo(deps), Promise.resolve(deps.getPluginInfo())])
-  const loadedInfo = deps.getLoadedPluginVersion()
+  const { systemInfo, pluginInfo, loadedInfo } = await gatherSystemState(deps)
   const latestVersion = await deps.getLatestPluginVersion(systemInfo.loadedVersion)
   const installTag = deps.getSuggestedInstallTag(systemInfo.loadedVersion)
   const issues: DoctorIssue[] = []
@@ -122,6 +126,17 @@ export async function checkSystem(deps: SystemCheckDeps = defaultDeps): Promise<
       fix: "Update OpenCode to the latest stable release",
       severity: "warning",
       affects: ["tooling", "doctor"],
+    })
+  }
+
+  if (systemInfo.opencodeVersion?.startsWith("2.")) {
+    issues.push({
+      title: "OpenCode 2 workflow support is incomplete",
+      description: systemInfo.opencodeVersion === "2.5.1"
+        ? "OpenCode 2.5.1 is a preview target. Full Oh My OpenAgent workflow support is not available."
+        : `Full Oh My OpenAgent workflow support has not been verified on OpenCode ${systemInfo.opencodeVersion}.`,
+      severity: "warning",
+      affects: ["run", "plugin features"],
     })
   }
 

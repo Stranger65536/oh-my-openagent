@@ -1,5 +1,5 @@
 import pc from "picocolors"
-import type { RunOptions, RunContext } from "./types"
+import type { RunOptions, RunContext, ServerConnection } from "./types"
 import { createEventState, processEvents, serializeError } from "./events"
 import { loadPluginConfig } from "../../plugin-config"
 import { createServerConnection } from "./server-connection"
@@ -17,6 +17,8 @@ import { createCliPostHog } from "../../shared/posthog"
 import { dispatchInternalPrompt, isInternalPromptDispatchAccepted } from "../../shared/prompt-async-gate"
 import { isAmbiguousPostDispatchPromptFailure } from "../../shared/prompt-failure-classifier"
 import { resolveRunnableRunAgent } from "./runnable-agent-resolver"
+import { V2RunClient } from "./v2-http"
+import { runV2 } from "./v2-run"
 
 export { resolveRunAgent }
 
@@ -62,11 +64,35 @@ export async function run(options: RunOptions): Promise<number> {
   try {
     const resolvedModel = resolveRunModel(options.model)
 
-    const { client, cleanup: serverCleanup } = await createServerConnection({
-      port: options.port,
-      attach: options.attach,
-      signal: abortController.signal,
-    })
+    const abortStartup = () => abortController.abort()
+    let connection: ServerConnection
+    process.on("SIGINT", abortStartup)
+    try {
+      connection = await createServerConnection({
+        port: options.port,
+        attach: options.attach,
+        signal: abortController.signal,
+        json: options.json,
+      })
+      if (abortController.signal.aborted) {
+        await connection.cleanup()
+        abortController.signal.throwIfAborted()
+      }
+    } finally {
+      process.removeListener("SIGINT", abortStartup)
+    }
+    const { client, cleanup: serverCleanup } = connection
+
+    if (client instanceof V2RunClient) {
+      const outcome = await runV2(client, options, resolvedAgent, resolvedModel).finally(serverCleanup)
+      const { exitCode, sessionId, messageCount, summary } = outcome
+      const durationMs = Date.now() - startTime
+      if (options.onComplete && outcome.terminal) {
+        await executeOnCompleteHook({ command: options.onComplete, sessionId, exitCode, durationMs, messageCount })
+      }
+      jsonManager?.emitResult({ sessionId, success: exitCode === 0, durationMs, messageCount, summary })
+      return exitCode
+    }
 
     const cleanup = () => {
       serverCleanup()

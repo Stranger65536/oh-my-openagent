@@ -40,16 +40,18 @@ export async function buildPrometheusAgentConfig(params: {
   userCategories: Record<string, CategoryConfig> | undefined
   currentModel: string | undefined
   disabledTools?: readonly string[]
+  availableModels?: Set<string>
 }): Promise<Record<string, unknown>> {
   const categoryConfig = params.pluginPrometheusOverride?.category
     ? resolveCategoryConfig(params.pluginPrometheusOverride.category, params.userCategories)
     : undefined
 
   const requirement = AGENT_MODEL_REQUIREMENTS["prometheus"]
-  const connectedProviders = readConnectedProvidersCache()
-  const availableModels = await fetchAvailableModels(undefined, {
-    connectedProviders: connectedProviders ?? undefined,
-  })
+  const availableModels =
+    params.availableModels ??
+    (await fetchAvailableModels(undefined, {
+      connectedProviders: readConnectedProvidersCache() ?? undefined,
+    }))
 
   const configuredPrometheusModel = params.pluginPrometheusOverride?.model ?? categoryConfig?.model
 
