@@ -47,7 +47,7 @@ export interface MonitorManagerDeps {
 }
 
 export interface MonitorManagerOptions {
-  pluginContext: Pick<PluginInput, "client" | "directory">
+  pluginContext?: Pick<PluginInput, "client" | "directory">
   config?: Partial<MonitorConfig>
   deps?: MonitorManagerDeps
 }

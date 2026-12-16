@@ -18,6 +18,12 @@ type MonitorStartConfig = {
   monitor?: Partial<NonNullable<OhMyOpenCodeConfig["monitor"]>>
 }
 
+export type MonitorStartExecutionContext = {
+  sessionID: string
+  messageID: string
+  ask?: (input: BashPermissionAskInput) => Promise<void>
+}
+
 const DEFAULT_MONITOR_CONFIG = {
   enabled: false,
   live_mode_enabled: false,
@@ -77,6 +83,56 @@ To stop this monitor, call monitor_stop with monitor_id="${input.monitorId}".
 output arrives automatically: do not poll`
 }
 
+export async function executeMonitorStart(
+  args: MonitorStartArgs,
+  ctx: MonitorStartExecutionContext,
+  manager: MonitorManager,
+  pluginConfig: MonitorStartConfig,
+): Promise<string> {
+  const monitorConfig = getMonitorConfig(pluginConfig)
+
+  const permission = await checkMonitorCommandPermission(args.command, {
+    config: monitorConfig,
+    ...(ctx.ask ? { bashPermissionAsk: ctx.ask } : {}),
+  })
+
+  if (!permission.allowed) {
+    return `[ERROR] monitor_start denied: ${permission.reason}`
+  }
+
+  const filterResult = createMonitorFilter(args.match_pattern, {
+    patternMaxLength: monitorConfig.pattern_max_length,
+  })
+
+  if (!filterResult.filter) {
+    return `[ERROR] monitor_start match_pattern rejected: ${filterResult.error ?? "invalid pattern"}`
+  }
+
+  const effectiveMode = getEffectiveMode(args.mode, monitorConfig.live_mode_enabled)
+
+  try {
+    const record = await manager.start({
+      command: args.command,
+      label: args.label,
+      mode: effectiveMode.mode,
+      matchPattern: args.match_pattern,
+      parentSessionId: ctx.sessionID,
+      parentMessageId: ctx.messageID,
+    })
+
+    return formatStartResult({
+      monitorId: record.id,
+      label: record.label,
+      mode: effectiveMode.mode,
+      maxMonitorsPerSession: monitorConfig.max_monitors_per_session,
+      maxRuntimeMs: monitorConfig.max_runtime_ms,
+      note: effectiveMode.note,
+    })
+  } catch {
+    return `[ERROR] monitor_start failed for label: ${args.label ?? "(manager-assigned label)"}`
+  }
+}
+
 export function createMonitorStart(
   manager: MonitorManager,
   pluginConfig: MonitorStartConfig,
@@ -99,48 +155,16 @@ export function createMonitorStart(
     },
     async execute(args: MonitorStartArgs, toolContext) {
       const ctx = toolContext as MonitorToolContext
-      const monitorConfig = getMonitorConfig(pluginConfig)
-
-      const permission = await checkMonitorCommandPermission(args.command, {
-        config: monitorConfig,
-        ...(ctx.ask ? { bashPermissionAsk: ctx.ask } : {}),
-      })
-
-      if (!permission.allowed) {
-        return `[ERROR] monitor_start denied: ${permission.reason}`
-      }
-
-      const filterResult = createMonitorFilter(args.match_pattern, {
-        patternMaxLength: monitorConfig.pattern_max_length,
-      })
-
-      if (!filterResult.filter) {
-        return `[ERROR] monitor_start match_pattern rejected: ${filterResult.error ?? "invalid pattern"}`
-      }
-
-      const effectiveMode = getEffectiveMode(args.mode, monitorConfig.live_mode_enabled)
-
-      try {
-        const record = await manager.start({
-          command: args.command,
-          label: args.label,
-          mode: effectiveMode.mode,
-          matchPattern: args.match_pattern,
-          parentSessionId: ctx.sessionID,
-          parentMessageId: ctx.messageID,
-        })
-
-        return formatStartResult({
-          monitorId: record.id,
-          label: record.label,
-          mode: effectiveMode.mode,
-          maxMonitorsPerSession: monitorConfig.max_monitors_per_session,
-          maxRuntimeMs: monitorConfig.max_runtime_ms,
-          note: effectiveMode.note,
-        })
-      } catch {
-        return `[ERROR] monitor_start failed for label: ${args.label ?? "(manager-assigned label)"}`
-      }
+      return executeMonitorStart(
+        args,
+        {
+          sessionID: ctx.sessionID,
+          messageID: ctx.messageID,
+          ...(ctx.ask ? { ask: ctx.ask } : {}),
+        },
+        manager,
+        pluginConfig,
+      )
     },
   })
 }

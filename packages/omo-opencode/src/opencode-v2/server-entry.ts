@@ -3,13 +3,18 @@ import * as Plugin from "@opencode/plugin/promise/plugin"
 import { log } from "../shared/logger"
 import { registerCompactionHooks } from "./compaction-hooks"
 import { registerCommentChecker } from "./comment-checker"
+import { registerContextInjection } from "./context-injection"
+import { registerGoalTools } from "./goal-tools"
 import { registerJsonErrorRecovery } from "./json-error-recovery"
 import { registerKeywordHooks } from "./keyword-hooks"
 import { registerMcpDefaults } from "./mcp-defaults"
 import { registerModelSelection } from "./model-selection"
+import { registerMonitorTools } from "./monitor-tools"
+import { registerPrometheusMdOnlyGuard } from "./prometheus-md-only"
 import { readRosterConfig, registerAgents } from "./register-agents"
 import { registerSearchCompatibility } from "./search-compatibility"
 import { OPENCODE_V2_NOTICE_MESSAGE } from "./startup-notice"
+import { registerTaskTools } from "./task-tools"
 import { registerToolOutputTruncation } from "./tool-output-truncation"
 import { registerWriteExistingFileGuard } from "./write-existing-file-guard"
 
@@ -23,7 +28,13 @@ export const opencodeV2Server = Plugin.define({
 
     const { config, valid } = readRosterConfig(context.location.directory)
     const hookConfig = valid ? config : undefined
-    const cleanups: Plugin.Cleanup[] = [await registerAgents(context, config)]
+    const prometheusMdOnlyGuardActive =
+      hookConfig !== undefined &&
+      !hookConfig.disabled_hooks?.includes("prometheus-md-only") &&
+      !context.location.workspaceID
+    const cleanups: Plugin.Cleanup[] = [
+      await registerAgents(context, config, { prometheusMdOnlyGuardActive }),
+    ]
     const cleanup = async () => {
       const results = await Promise.allSettled(cleanups.map(async (dispose) => dispose()))
       const errors = results.flatMap((result) => (result.status === "rejected" ? [result.reason] : []))
@@ -37,16 +48,26 @@ export const opencodeV2Server = Plugin.define({
       if (cleanupJsonErrorRecovery) cleanups.push(cleanupJsonErrorRecovery)
       const cleanupWriteGuard = await registerWriteExistingFileGuard(context, hookConfig)
       if (cleanupWriteGuard) cleanups.push(cleanupWriteGuard)
+      const cleanupPrometheusGuard = await registerPrometheusMdOnlyGuard(context, hookConfig)
+      if (cleanupPrometheusGuard) cleanups.push(cleanupPrometheusGuard)
       const cleanupCommentChecker = await registerCommentChecker(context, hookConfig)
       if (cleanupCommentChecker) cleanups.push(cleanupCommentChecker)
       const cleanupKeywordHooks = await registerKeywordHooks(context, hookConfig)
       if (cleanupKeywordHooks) cleanups.push(cleanupKeywordHooks)
       const cleanupCompactionHooks = await registerCompactionHooks(context, hookConfig)
       if (cleanupCompactionHooks) cleanups.push(cleanupCompactionHooks)
+      const cleanupContextInjection = await registerContextInjection(context, hookConfig)
+      if (cleanupContextInjection) cleanups.push(cleanupContextInjection)
       const cleanupSearch = await registerSearchCompatibility(context, hookConfig)
       if (cleanupSearch) cleanups.push(cleanupSearch)
+      const cleanupMonitorTools = await registerMonitorTools(context, hookConfig)
+      if (cleanupMonitorTools) cleanups.push(cleanupMonitorTools)
       const cleanupMcp = await registerMcpDefaults(context, hookConfig)
       if (cleanupMcp) cleanups.push(cleanupMcp)
+      const cleanupGoalTools = await registerGoalTools(context, hookConfig)
+      if (cleanupGoalTools) cleanups.push(cleanupGoalTools)
+      const cleanupTaskTools = await registerTaskTools(context, hookConfig)
+      if (cleanupTaskTools) cleanups.push(cleanupTaskTools)
       log(
         config
           ? "[opencode-v2] preview loaded; most OmO tools and workflow hooks are unavailable"

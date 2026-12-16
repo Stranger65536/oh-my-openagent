@@ -1,30 +1,36 @@
 import type { Context, KeymapCommand } from "@opencode/plugin/tui/context"
 import type { MouseEvent } from "@opentui/core"
+import { createSignal } from "solid-js"
 
 import { OMO_CHILD_PICKER } from "./tui-child-picker"
+import { buildOverviewLines, readSessionGoals } from "./tui-overview"
 import { sideParentID } from "./tui-side-session"
 
 export const OMO_PANEL = "omo-session"
+
+const OVERVIEW_REFRESH_MS = 1_000
 
 export function registerTuiSlots(
   { data, keymap, ui }: Context,
   { createElement, insert, setProp }: typeof import("@opentui/solid"),
   sidebarEnabled: boolean,
+  directory: string,
+  localWorkspace = true,
 ): Array<() => void> {
   const text = (content: string | (() => string)) => {
     const node = createElement("text")
     insert(node, content)
     return node
   }
-  const nativeJobs = (sessionID: string) => data.session.get(sessionID)
-    ? `Native running jobs: ${data.job.list(sessionID).length}`
-    : "Native running jobs: unavailable"
+  const [overviewTick, setOverviewTick] = createSignal(0)
   const renderSummary = (sessionID: () => string, panel: boolean) => {
     const box = createElement("box")
     setProp(box, "flexDirection", "column")
     insert(box, text(panel ? "OmO session overview" : "OmO"))
-    insert(box, text(() => nativeJobs(sessionID())))
-    insert(box, text("OmO jobs and goals: unavailable"))
+    insert(box, () => {
+      overviewTick()
+      return buildOverviewLines(data, directory, sessionID(), localWorkspace).map((line) => text(line))
+    })
     if (panel) {
       const children = text("/omo-children")
       setProp(children, "onMouseUp", (event: MouseEvent) => {
@@ -67,6 +73,20 @@ export function registerTuiSlots(
   if (sidebarEnabled) {
     disposers.push(ui.slot({ append: "sidebar.content", render: (props) => renderSummary(() => props.sessionID, false) }))
   }
+  const currentGoalKey = () => {
+    const route = ui.router.current()
+    return route.type === "session"
+      ? JSON.stringify(readSessionGoals(directory, route.sessionID, localWorkspace))
+      : "none"
+  }
+  let lastGoalKey = currentGoalKey()
+  const refreshTimer = setInterval(() => {
+    const nextKey = currentGoalKey()
+    if (nextKey === lastGoalKey) return
+    lastGoalKey = nextKey
+    setOverviewTick((value) => value + 1)
+  }, OVERVIEW_REFRESH_MS)
+  disposers.unshift(() => clearInterval(refreshTimer))
   return disposers
 }
 

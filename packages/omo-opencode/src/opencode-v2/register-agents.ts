@@ -17,13 +17,15 @@ export function readRosterConfig(
 export async function registerAgents(
   ctx: Plugin.Context,
   config: OhMyOpenCodeConfig | undefined,
+  options: { prometheusMdOnlyGuardActive?: boolean } = {},
 ): Promise<Plugin.Cleanup> {
+  const prometheusMdOnlyGuardActive = options.prometheusMdOnlyGuardActive ?? false
   let roster: Awaited<ReturnType<typeof buildAgentRoster>> = []
   const stop = new AbortController()
   const initialized = Promise.withResolvers<undefined>()
   const resolveRoster = async () => {
     try {
-      return config ? await buildAgentRoster(ctx, config) : []
+      return config ? await buildAgentRoster(ctx, config, prometheusMdOnlyGuardActive) : []
     } catch (error) {
       if (!stop.signal.aborted) log("[opencode-v2] could not resolve agent models", { error: String(error) })
       return []

@@ -154,12 +154,15 @@ export function spawnMonitorProcess(
 
 export function createMonitorInjector(
   deps: MonitorManagerDeps | undefined,
-  pluginContext: Pick<PluginInput, "client" | "directory">,
+  pluginContext: Pick<PluginInput, "client" | "directory"> | undefined,
   record: MonitorRecord,
   scheduleFlush: (monitorId: string, delayMs: number, operation: () => Promise<void>) => void,
 ): MonitorInjector {
   if (deps?.createInjector) {
     return deps.createInjector(record, scheduleFlush)
+  }
+  if (!pluginContext) {
+    throw new Error("MonitorManager requires pluginContext when no custom injector is provided")
   }
 
   return new MonitorOutputInjector({

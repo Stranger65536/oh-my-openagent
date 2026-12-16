@@ -67,7 +67,7 @@ export const opencodeV2Tui = Plugin.define({
     context.keymap.layer(() => ({ mode: "global", commands }))
     const disposers = [
       stopRouteObserver,
-      ...registerTuiSlots(context, solid, sidebarEnabled),
+      ...registerTuiSlots(context, solid, sidebarEnabled, directory, !context.location?.workspaceID),
       ...subscribeToSessionToasts(context, isActive),
     ]
 

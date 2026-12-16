@@ -226,6 +226,34 @@ describe("OpenCode 2 preview roster", () => {
     expect(host.get("explore")?.description).toBeUndefined()
   })
 
+  test("#given an unknown config key #when Prometheus is registered without the guard #then edit remains denied", async () => {
+    // given
+    const fixture = project()
+    writeFileSync(
+      fixture.configFile,
+      JSON.stringify({
+        "[opencode]": {
+          unknown_fixture_key: true,
+          agents: {
+            sisyphus: { model: "fixture/worker" },
+            prometheus: { model: "fixture/worker" },
+          },
+        },
+      }),
+    )
+    const host = createHost(fixture.directory, [availableModel])
+
+    // when
+    const cleanup = await opencodeV2Server.setup(host.ctx)
+    try {
+      // then
+      const rules = host.get("prometheus")?.permissions ?? []
+      expect(rules).toContainEqual({ action: "edit", resource: "*", effect: "deny" })
+    } finally {
+      await cleanup?.()
+    }
+  })
+
   test.each([
     { initial: [], after: [availableModel], appears: true, edit: false },
     { initial: [availableModel], after: [], appears: false, edit: true },
@@ -537,6 +565,40 @@ describe("OpenCode 2 preview tool hook", () => {
       await cleanup?.()
     }
     expect([...host.tools.snapshot().values()].map((tool) => tool.execute)).toEqual(stock.map((tool) => tool.execute))
+  })
+
+  test.each([
+    { label: "enabled", preview: true, config: { monitor: { enabled: true } }, active: ["monitor_list", "monitor_output", "monitor_start", "monitor_stop"] },
+    { label: "disabled", preview: true, config: { monitor: { enabled: false } }, active: [] },
+    { label: "missing", preview: true, config: {}, active: [] },
+    { label: "invalid", preview: true, config: { monitor: { enabled: "yes" } }, active: [] },
+    {
+      label: "one tool disabled",
+      preview: true,
+      config: { monitor: { enabled: true }, disabled_tools: ["monitor_start"] },
+      active: ["monitor_list", "monitor_output", "monitor_stop"],
+    },
+    { label: "preview off", preview: false, config: { monitor: { enabled: true } }, active: [] },
+  ])("registers monitor tools only while the preview and monitor.enabled are active: $label", async ({ preview, config, active }) => {
+    // given
+    const fixture = project()
+    writeFileSync(fixture.configFile, JSON.stringify({ "[opencode]": config }))
+    const host = createHost(fixture.directory)
+
+    // when
+    const cleanup = await opencodeV2Server.setup({ ...host.ctx, options: { experimentalV2: preview } })
+    try {
+      // then
+      const names = [...host.tools.snapshot().keys()].filter((name) => name.startsWith("monitor_"))
+      expect(names.sort()).toEqual([...active].sort())
+      if (preview && config.monitor?.enabled === true) {
+        const list = host.tools.snapshot().get("monitor_list")
+        expect(list).toBeDefined()
+      }
+    } finally {
+      await cleanup?.()
+    }
+    expect([...host.tools.snapshot().keys()].filter((name) => name.startsWith("monitor_"))).toEqual([])
   })
 
   test.each([

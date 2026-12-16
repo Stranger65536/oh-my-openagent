@@ -54,6 +54,12 @@ export class MonitorManager implements MonitorManagerContract {
   }
 
   async start(opts: MonitorStartOpts): Promise<MonitorRecord> {
+    if (this.shutdownTriggered) {
+      throw new Error("monitor manager is shut down")
+    }
+    if (!this.options.pluginContext && !this.options.deps?.createInjector) {
+      throw new Error("MonitorManager requires pluginContext when no custom injector is provided")
+    }
     if (this.isBackgroundSession(opts.parentSessionId)) {
       throw new Error("monitor_start is only available from a primary session")
     }

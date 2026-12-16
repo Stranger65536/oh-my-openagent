@@ -437,3 +437,48 @@ describe("MonitorManager", () => {
     })
   })
 })
+
+describe("MonitorManager options", () => {
+  test("#given no pluginContext and no custom injector #when start runs #then it rejects before spawning", async () => {
+    // given
+    const scheduler = createFakeScheduler()
+    let spawned = 0
+    const manager = new MonitorManager({
+      config: { max_runtime_ms: 60_000 },
+      deps: {
+        spawnMonitoredProcess: () => {
+          spawned += 1
+          return createNeverExitingProcess([])
+        },
+        scheduler: {
+          setTimer: scheduler.setTimer,
+          clearTimer: scheduler.clearTimer,
+          now: () => 0,
+        },
+        registerManagerForCleanup: () => {},
+        unregisterManagerForCleanup: () => {},
+        log: () => {},
+      },
+    })
+
+    // when
+    const start = manager.start({ command: "cmd", parentSessionId: "s1" })
+
+    // then
+    await expectRejectsWithMessage(start, "requires pluginContext")
+    expect(spawned).toBe(0)
+    await manager.shutdown()
+  })
+
+  test("#given shutdown #when start runs again #then it rejects before spawning", async () => {
+    const { manager, spawnCalls } = createManagerHarness()
+    await startMonitor(manager, "first", "s1")
+    await manager.shutdown()
+    const spawned = spawnCalls.length
+    await expectRejectsWithMessage(
+      manager.start({ command: "after-shutdown", parentSessionId: "s1" }),
+      "monitor manager is shut down",
+    )
+    expect(spawnCalls.length).toBe(spawned)
+  })
+})

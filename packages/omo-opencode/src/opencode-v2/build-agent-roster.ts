@@ -12,7 +12,11 @@ import { applyAgentPermissions } from "./roster-permissions"
 
 type Contribution = (editor: AgentEditor) => void
 
-export async function buildAgentRoster(ctx: Plugin.Context, config: OhMyOpenCodeConfig): Promise<Contribution[]> {
+export async function buildAgentRoster(
+  ctx: Plugin.Context,
+  config: OhMyOpenCodeConfig,
+  prometheusMdOnlyGuardActive = false,
+): Promise<Contribution[]> {
   const [{ data: models }, { data: hostDefault }] = await Promise.all([ctx.model.list(), ctx.model.default()])
   const disabledProviders = config.disabled_providers ?? []
   const enabled = models.filter(
@@ -87,12 +91,19 @@ export async function buildAgentRoster(ctx: Plugin.Context, config: OhMyOpenCode
           variant,
         },
         config.disabled_tools ?? [],
+        prometheusMdOnlyGuardActive,
       ),
     ]
   })
 }
 
-function contribution(id: string, config: AgentConfig, model: Model.Ref, disabledTools: string[]): Contribution {
+function contribution(
+  id: string,
+  config: AgentConfig,
+  model: Model.Ref,
+  disabledTools: string[],
+  prometheusMdOnlyGuardActive: boolean,
+): Contribution {
   return (editor) => {
     const existed = editor.get(id) !== undefined
     const hostRules = editor.get("build")?.permissions
@@ -106,7 +117,14 @@ function contribution(id: string, config: AgentConfig, model: Model.Ref, disable
       agent.steps = config.maxSteps
       if (config.temperature !== undefined) agent.request.body.temperature = config.temperature
       if (config.top_p !== undefined) agent.request.body.top_p = config.top_p
-      applyAgentPermissions(agent.permissions, id, config, disabledTools, existed ? undefined : hostRules)
+      applyAgentPermissions(
+        agent.permissions,
+        id,
+        config,
+        disabledTools,
+        existed ? undefined : hostRules,
+        prometheusMdOnlyGuardActive,
+      )
     })
   }
 }

@@ -31,6 +31,7 @@ export function applyAgentPermissions(
   config: AgentConfig,
   disabledTools: string[],
   hostBaseline: Rules | undefined,
+  prometheusMdOnlyGuardActive = false,
 ): void {
   if (hostBaseline) rules.push(...hostBaseline.filter((rule) => rule.effect !== "allow"))
   const permissions: Record<string, string | Record<string, string> | undefined> = config.permission ?? {}
@@ -63,7 +64,8 @@ export function applyAgentPermissions(
     rules.push({ action: "subagent", resource: "*", effect: "deny" })
   }
   if (id === "prometheus") {
-    // The V1 Markdown-only write hook is not installed in the preview.
-    rules.push({ action: "edit", resource: "*", effect: "deny" }, { action: "shell", resource: "*", effect: "deny" })
+    // V1 denies bash for Prometheus; file edits are gated by the preview prometheus-md-only guard when active.
+    rules.push({ action: "shell", resource: "*", effect: "deny" })
+    if (!prometheusMdOnlyGuardActive) rules.push({ action: "edit", resource: "*", effect: "deny" })
   }
 }
