@@ -112,11 +112,12 @@ export async function runDoctor(options: DoctorOptions): Promise<DoctorResult> {
   const start = performance.now()
 
   const target = options.target ?? "opencode"
-  const allChecks = target === "codex" ? getCodexCheckDefinitions() : getAllCheckDefinitions()
+  const systemInfoPromise = gatherSystemInfo()
+  const allChecks = target === "codex" ? getCodexCheckDefinitions() : getAllCheckDefinitions(systemInfoPromise)
 
   const checksPromise = Promise.all([
     Promise.all(allChecks.map(runCheck)),
-    gatherSystemInfo(),
+    systemInfoPromise,
     gatherToolsSummary(),
     target === "codex" ? gatherCodexSummary() : Promise.resolve(undefined),
     gatherEditionDistTags(target),

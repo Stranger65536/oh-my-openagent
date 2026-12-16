@@ -1,6 +1,6 @@
-import type { GlobResult } from "./types"
+import type { FileMatch, GlobResult } from "./types"
 
-export function formatGlobResult(result: GlobResult): string {
+export function formatGlobResult(result: Omit<GlobResult, "files"> & { files: readonly Pick<FileMatch, "path">[] }): string {
   if (result.error) {
     return `Error: ${result.error}`
   }

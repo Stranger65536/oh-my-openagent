@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from "node:fs"
 import { join } from "node:path"
+import { fileURLToPath } from "node:url"
 
 import {
   ACCEPTED_PACKAGE_NAMES,
@@ -54,14 +55,19 @@ function isOmoSourceFileSpec(name: string): boolean {
   return /\/(omo(?:-[^/]*)?|oh-my-opencode|oh-my-openagent)\/(src|dist)\/index\.(ts|js)$/.test(normalized)
 }
 
-function fileEntryPackageJsonPath(entry: string): string {
-  let path = entry.slice("file:".length)
-  if (path.startsWith("//")) path = path.slice(2)
-  return join(path, "package.json")
+function fileEntryPackageJsonPath(entry: string): string | null {
+  if (!entry.startsWith("file://")) return join(entry.slice("file:".length), "package.json")
+  try {
+    const url = new URL(entry)
+    return url.hostname ? null : join(fileURLToPath(url), "package.json")
+  } catch (error) {
+    log("[tui-plugin-config] Invalid file plugin URL", { error: String(error) })
+    return null
+  }
 }
 
-function packageJsonExportsTui(pkgJsonPath: string): boolean | null {
-  if (!existsSync(pkgJsonPath)) return null
+function packageJsonExportsTui(pkgJsonPath: string | null): boolean | null {
+  if (!pkgJsonPath || !existsSync(pkgJsonPath)) return null
 
   try {
     const parsed = JSON.parse(readFileSync(pkgJsonPath, "utf-8")) as { exports?: unknown }
@@ -106,7 +112,7 @@ export function isOurFilePluginEntry(entry: unknown): boolean {
   if (typeof entry !== "string" || !entry.startsWith("file:")) return false
   try {
     const pkgJsonPath = fileEntryPackageJsonPath(entry)
-    if (!existsSync(pkgJsonPath)) return false
+    if (!pkgJsonPath || !existsSync(pkgJsonPath)) return false
     const parsed = JSON.parse(readFileSync(pkgJsonPath, "utf-8")) as { name?: unknown }
     return typeof parsed.name === "string" && (ACCEPTED_PACKAGE_NAMES as readonly string[]).includes(parsed.name)
   } catch (error) {

@@ -49,7 +49,12 @@ function findFirstAllowedReplacement(
   return undefined
 }
 
-function applyToHolder(label: string, holder: ModelHolder, disabled: readonly string[]): void {
+function applyToHolder(
+  label: string,
+  holder: ModelHolder,
+  disabled: readonly string[],
+  reportError: typeof addConfigLoadError,
+): void {
   const normalizedChain = normalizeFallbackModels(holder.fallback_models)
   if (normalizedChain) {
     const filteredChain = filterDisabledProviderModels(normalizedChain, disabled)
@@ -80,7 +85,7 @@ function applyToHolder(label: string, holder: ModelHolder, disabled: readonly st
       const message =
         `${label} primary model "${holder.model}" uses a disabled provider and no allowed entry is available in fallback_models. ` +
         `Either remove the provider from disabled_providers or add an allowed entry to fallback_models.`
-      addConfigLoadError({ path: `disabled_providers:${label}`, error: message })
+      reportError({ path: `disabled_providers:${label}`, error: message })
       log(`[${HOOK_NAME}] ${message}`, { label, primary: holder.model })
     }
   }
@@ -94,14 +99,17 @@ function applyToHolder(label: string, holder: ModelHolder, disabled: readonly st
  * Returns the same config reference (mutated in place). Safe to call when
  * `disabled_providers` is unset or empty - it becomes a no-op.
  */
-export function applyDisabledProviders(config: OhMyOpenCodeConfig): OhMyOpenCodeConfig {
+export function applyDisabledProviders(
+  config: OhMyOpenCodeConfig,
+  reportError = addConfigLoadError,
+): OhMyOpenCodeConfig {
   const disabled = config.disabled_providers ?? []
   if (disabled.length === 0) return config
 
   if (config.agents) {
     for (const [name, agentConfig] of Object.entries(config.agents)) {
       if (agentConfig && typeof agentConfig === "object") {
-        applyToHolder(`agents.${name}`, agentConfig as ModelHolder, disabled)
+        applyToHolder(`agents.${name}`, agentConfig as ModelHolder, disabled, reportError)
       }
     }
   }
@@ -109,7 +117,7 @@ export function applyDisabledProviders(config: OhMyOpenCodeConfig): OhMyOpenCode
   if (config.categories) {
     for (const [name, categoryConfig] of Object.entries(config.categories)) {
       if (categoryConfig && typeof categoryConfig === "object") {
-        applyToHolder(`categories.${name}`, categoryConfig as ModelHolder, disabled)
+        applyToHolder(`categories.${name}`, categoryConfig as ModelHolder, disabled, reportError)
       }
     }
   }

@@ -27,5 +27,6 @@ describe("oh-my-openagent plugin export shape", () => {
     expect(typeof setup).toBe("function")
     if (typeof setup !== "function") return
     expect(await setup({})).toBeUndefined()
+    expect(await setup({ options: { experimentalV2: false } })).toBeUndefined()
   })
 })

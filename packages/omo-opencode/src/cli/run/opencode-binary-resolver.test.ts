@@ -2,11 +2,9 @@
 
 import { describe, expect, it } from "bun:test"
 import { delimiter, join, posix, win32 } from "node:path"
-import type { spawnWithWindowsHide } from "../../shared/spawn-with-windows-hide"
 import {
   buildPathWithBinaryFirst,
   collectCandidateBinaryPaths,
-  canExecuteBinary,
   findWorkingOpencodeBinary,
   withWorkingOpencodePath,
 } from "./opencode-binary-resolver"
@@ -50,29 +48,24 @@ describe("findWorkingOpencodeBinary", () => {
       if (command === "opencode") return "/bad/opencode"
       return undefined
     }
-    const probe = async (binaryPath: string): Promise<boolean> => binaryPath === "/good/opencode"
+    const probe = async (binaryPath: string) => binaryPath === "/good/opencode" ? "2.5.1" : undefined
 
     // when
-    const resolved = await findWorkingOpencodeBinary(pathEnv, probe, which, "darwin")
+    const resolved = await findWorkingOpencodeBinary(pathEnv, { probe, which, platform: "darwin" })
 
     // then
-    expect(resolved).toBe("/good/opencode")
+    expect(resolved).toEqual({ path: "/good/opencode", version: "2.5.1" })
   })
-})
 
-describe("canExecuteBinary", () => {
-  it("returns false when a binary probe cannot spawn the candidate", async () => {
+  it("skips a candidate that cannot be spawned", async () => {
     // given
     const binaryPath = join("/definitely-missing", "opencode")
-    const spawn = (): ReturnType<typeof spawnWithWindowsHide> => {
-      throw new Error("spawn failed")
-    }
 
     // when
-    const canExecute = await canExecuteBinary(binaryPath, spawn)
+    const resolved = await findWorkingOpencodeBinary("", { which: () => binaryPath })
 
     // then
-    expect(canExecute).toBe(false)
+    expect(resolved).toBeUndefined()
   })
 })
 
@@ -95,13 +88,13 @@ describe("withWorkingOpencodePath", () => {
     // given
     const originalPath = process.env.PATH
     process.env.PATH = ["/bad", "/other"].join(delimiter)
-    const finder = async (): Promise<string | null> => "/good/opencode"
+    const finder = async () => ({ path: "/good/opencode", version: "2.5.1" })
     let observedPath = ""
 
     // when
     await withWorkingOpencodePath(async () => {
       observedPath = process.env.PATH ?? ""
-    }, finder)
+    }, undefined, finder)
 
     // then
     expect(observedPath).toBe(["/good", "/bad", "/other"].join(delimiter))
@@ -113,14 +106,14 @@ describe("withWorkingOpencodePath", () => {
     // given
     const originalPath = process.env.PATH
     process.env.PATH = ["/bad", "/other"].join(delimiter)
-    const finder = async (): Promise<string | null> => join("/good", "opencode")
+    const finder = async () => ({ path: join("/good", "opencode"), version: "2.5.1" })
 
     // when
     let thrown: Error | undefined
     try {
       await withWorkingOpencodePath(async () => {
         throw new Error("boom")
-      }, finder)
+      }, undefined, finder)
     } catch (error) {
       if (!(error instanceof Error)) throw error
       thrown = error

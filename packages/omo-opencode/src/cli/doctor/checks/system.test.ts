@@ -145,6 +145,46 @@ describe("system check", () => {
     })
   })
 
+  describe("#given a healthy plugin configuration", () => {
+    it.each([
+      ["2.5.1", "warn"],
+      ["2.5.2", "warn"],
+      ["1.19.3", "pass"],
+    ] as const)("reports System status %s as %s", async (version, status) => {
+      // given
+      mockGetOpenCodeVersion.mockResolvedValue(version)
+      mockGetPluginInfo.mockReturnValue({
+        registered: true,
+        entry: PLUGIN_NAME,
+        isPinned: false,
+        pinnedVersion: null,
+        configPath: null,
+        isLocalDev: false,
+      })
+      mockGetLoadedPluginVersion.mockReturnValue({
+        cacheDir: "/tmp/cache",
+        cachePackagePath: "/tmp/package.json",
+        installedPackagePath: "/tmp/node_modules/oh-my-openagent/package.json",
+        expectedVersion: "3.11.0",
+        loadedVersion: "3.11.0",
+      })
+
+      // when
+      const result = await checkSystem(createSystemDeps())
+
+      // then
+      expect(result.status).toBe(status)
+      if (status === "warn") {
+        expect(result.issues).toEqual([expect.objectContaining({
+          severity: "warning",
+          affects: expect.arrayContaining(["run"]),
+        })])
+      } else {
+        expect(result.issues).toEqual([])
+      }
+    })
+  })
+
   describe("#given cache directory contains spaces", () => {
     it("uses a quoted cache directory in mismatch fix command", async () => {
       //#given

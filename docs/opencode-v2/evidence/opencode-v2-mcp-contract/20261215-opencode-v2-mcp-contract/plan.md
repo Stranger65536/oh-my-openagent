@@ -1,0 +1,11 @@
+# OpenCode 2.5.1 MCP contract spike
+
+Assignment: `OMO-V2-MCP-CONTRACT`. Base: `f2af21a30a6215302e484b5a220f908a3b0e7312`. This directory contains only local, throwaway fixtures and evidence.
+
+1. Confirm the assigned worktree is clean and read the V1 order owner, the V2 public MCP Editor, and policy docs. Use the real pinned Windows binary and the `opencode-qa` Case B pattern. Identify exact routes and schemas using the binary's own OpenAPI surface.
+2. Add `fixtures/omo/index.js` with one synchronous MCP transform. Inspect a single synthetic name with `get` and `list`, add the default only if missing, and call `remove` first when the synthetic `disabled_mcps` veto matches. Add `fixtures/companion/index.js` with a controlled same-name replacement to expose actual ordering. Log only synthetic editor inputs and outputs; log plugin setup and cleanup.
+3. Add `probe.mjs` with isolated HOME, USERPROFILE, XDG, Windows app directories, temp, and service; a stateless loopback MCP endpoint; public HTTP requests; and bounded owned-process cleanup. Snapshot live config file hashes and the live SQLite `session` count read-only before and after. Capture the actual binary version and hash, source hashes, OpenAPI routes, transform traces, safe wire method receipts, and HTTP results with a distinct run identity.
+4. Independently exercise no plugin control, builtin missing, native enabled and disabled collisions, veto of a missing/default name and of each native state, both configured plugin orders with an actual same-name write, host `mcp.use` denial, and a single benign MCP tool invocation on the enabled path. Disable the plugin in the running isolated location and use public config reload to check the contribution disappears and the plugin cleanup runs.
+5. Record observations and exact gaps in `findings.md`. Verify the final receipt against its matching fixture version, confirm no tracked changes, and distinguish proof for a missing-only contribution from proof of a final veto.
+
+References: [V2 MCP Editor](https://opencode.ai/docs/build/plugins/server#mcps), [V2 MCP config](https://opencode.ai/docs/mcp-servers), [V2 policy](https://opencode.ai/docs/policies), [V2 HTTP API](https://opencode.ai/docs/build/api), and [V1 pipeline](../../../packages/omo-opencode/src/plugin-handlers/mcp-config-handler.ts).

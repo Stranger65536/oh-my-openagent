@@ -1,10 +1,9 @@
 import type { OhMyOpenCodeConfig } from "../config"
 import { getAgentDisplayName, getAgentListDisplayName } from "../shared/agent-display-names"
+import { TASK_DENIED_SUBAGENT_KEYS } from "../shared/agent-tool-restrictions"
 import { isTaskSystemEnabled } from "../shared"
 
 type AgentWithPermission = { permission?: Record<string, unknown> }
-
-const TASK_DENIED_SUBAGENT_KEYS = ["librarian", "explore", "oracle", "multimodal-looker", "metis", "momus"] as const
 
 function getConfigQuestionPermission(): string | null {
   const configContent = process.env.OPENCODE_CONFIG_CONTENT

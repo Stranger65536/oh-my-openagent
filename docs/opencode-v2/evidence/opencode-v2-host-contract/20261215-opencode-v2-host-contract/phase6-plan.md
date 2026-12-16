@@ -1,0 +1,6 @@
+# Task 3 review follow-up
+
+- `script/qa/fixtures/opencode-v2-child-probe/index.ts`: observe the actual wait invocation and settlement separately from context retrieval, and record the caller's exact session and message IDs. Exercise the wait detector against an immediate stand-in in a disposable copy.
+- `script/qa/opencode-v2-child-fixture.mjs`: isolate model-input notices by child ID, state and their own payload; distinguish normal SSE EOF, malformed frames and owned stop; fingerprint the event builder and check copied plugin identity. Stop owned Windows service trees with bounded, positive confirmation; never target a PID once its owned process has exited. Snapshot absent DB/table facts without masking I/O and SQLite failures.
+- `script/qa/opencode-v2-fanout.mjs`: assert exact request/replay IDs and model-input notice correlation, hold the live provider throughout a bounded wait check, invalidate run claims on broken evidence, preserve preflight and teardown receipts, and compare successful read-only snapshots.
+- Verify with the real 2.5.1 full and focused blocker lanes, fresh absent-data and invalid-data preflight controls, and small targeted negative controls for the wait, model input and SSE boundaries. Write new receipts and a separate evidence addendum; preserve historical captures.

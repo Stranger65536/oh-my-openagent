@@ -1,0 +1,11 @@
+# Lane 2: Additive OpenCode V2 TUI
+
+Base: `0614f9cc09`. Parent tracking: `issue-.21`. The assigned worktree is already isolated. Use the pinned 2.5.1 declarations and the prior TUI audit as the spec.
+
+1. Extend `packages/omo-opencode/src/opencode-v2/tui-entry.test.ts` through the real dual-generation export. Record public registrations, command results and cleanup at the host boundary. Capture RED when the existing setup only shows its notice. Also check a held side creation to detect duplicate or stale dispatch.
+2. In `tui-entry.ts`, keep the preview toast and wire plugin-lifetime cleanup. Add `tui-view.ts` for additive home/status/sidebar/panel slots and an owned panel toggle; keep renderer imports lazy so the V1 entry remains loadable without a V2 renderer. Show cached native data only where available and label OmO job/goal data separately.
+3. Add `tui-side-session.ts` for the registered `/btw` and `/btw-back` commands. Use an explicit query or a native dialog; send at most one user-written prompt to the newly created unlinked session, with a local in-flight guard and stale-route/disposal checks. Verify selection, metadata and native route return. Keep the parent untouched and record the exact isolated first-prompt exception in the existing prompt-route audit.
+4. Add `tui-notifications.ts` for scoped native execution toasts, replay deduplication and teardown. Verify all registration and command tests GREEN, then run the V2/TUI focused tests, adapter check and whitespace check.
+5. Build the actual TUI bundle and exercise its `./tui` export in a temporary package with the isolated stock binary, prior audit's loopback provider and ConPTY. Assert picker, slots/panel, terminal event toast, parent/side isolation, return and headless behavior. Store sanitized evidence and `task-1-report.md` in this directory. Leave the worktree uncommitted.
+
+Test authoring gate: the preview tests currently only exercise a warning. The new tests detect missing/leaked slot and subscription registrations, wrong command routing, duplicate async launches and prompts addressed to any session other than the new side. Each runs through the exported TUI `setup` and existing host API boundary; no production test seam or module mocks are needed.

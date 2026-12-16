@@ -1,6 +1,9 @@
 import * as Plugin from "@opencode/plugin/tui/plugin"
 
 import { OPENCODE_V2_NOTICE_DURATION_MS, OPENCODE_V2_NOTICE_MESSAGE, OPENCODE_V2_NOTICE_TITLE } from "./startup-notice"
+import { subscribeToSessionToasts } from "./tui-notifications"
+import { createSideSessionCommands } from "./tui-side-session"
+import { createPanelCommand, registerTuiSlots, OMO_PANEL } from "./tui-view"
 
 type NoticeToast = {
   readonly ui: {
@@ -26,7 +29,47 @@ export function showOpenCodeV2Notice(context: NoticeToast): void {
 
 export const opencodeV2Tui = Plugin.define({
   id: "oh-my-openagent:tui",
-  setup: (context) => {
+  setup: async (context) => {
     showOpenCodeV2Notice(context)
+    if (context.options?.experimentalV2 !== true) return
+    const solid = await import("@opentui/solid")
+    const directory = context.location?.directory ?? context.data.location.default().directory
+    const { validatePluginConfig } = await import("../config/validate")
+    const sidebarEnabled = validatePluginConfig(directory).config.tui?.sidebar?.enabled !== false
+    let active = true
+    const isActive = () => active
+    let routeGeneration = 0
+    let observedSessionID: string | undefined
+    const stopRouteObserver = context.ui.slot({
+      append: "app",
+      // Read the public route in the host's reactive app slot, including while the prompt is hidden.
+      render: () => () => {
+        const route = context.ui.router.current()
+        const sessionID = route.type === "session" ? route.sessionID : undefined
+        if (sessionID !== observedSessionID) {
+          observedSessionID = sessionID
+          routeGeneration++
+        }
+        return undefined
+      },
+    })
+    const commands = [
+      createPanelCommand(context, isActive),
+      ...createSideSessionCommands(context, isActive, () => routeGeneration),
+    ]
+    // Slash autocomplete has its own input mode and only lists reachable commands.
+    context.keymap.layer(() => ({ mode: "global", commands }))
+    const disposers = [
+      stopRouteObserver,
+      ...registerTuiSlots(context, solid, sidebarEnabled),
+      ...subscribeToSessionToasts(context, isActive),
+    ]
+
+    return () => {
+      if (!active) return
+      active = false
+      for (const dispose of disposers) dispose()
+      if (context.ui.panel.current()?.name === OMO_PANEL) context.ui.panel.close()
+    }
   },
 })

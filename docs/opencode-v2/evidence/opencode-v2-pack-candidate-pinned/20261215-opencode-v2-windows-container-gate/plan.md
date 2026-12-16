@@ -1,0 +1,11 @@
+# Windows container package gate
+
+Docker now reports a local Windows x64 engine after the user fixed the installation. Use an official Windows Server 2025 image pinned to its pulled digest, with Hyper-V isolation. This is a fresh container filesystem on the same physical runner. The Server Core pull timed out before the container could start, so use the smaller Microsoft Nano Server image and a Node bootstrap. Keep the same Bun, Node, npm, Git, source files, build outputs, and gate.
+
+Stage a one-commit Git snapshot at `f2af21a30a6215302e484b5a220f908a3b0e7312`. Copy the reviewed source and existing build files only after checking their paired inventory hashes, including all files in the paired pack inventory. Use the verified Windows Bun 1.4.4 executable and the same Node/Git installed binaries from the paired run. Do not mount the live worktree, profile, Git metadata or Docker socket.
+
+Copy staged inputs to the container filesystem, freeze the dependency install with scripts disabled, confirm both Bun executable resolutions, and run `bun test script/verify-openagent-wrapper.test.ts script/openagent-wrapper-install.test.ts script/package-layout.test.ts` exactly once after setup succeeds. Preserve the 15-second deadline and report the true exit code. Verify the reviewed inputs after the test and keep the log and image provenance. Unexpected setup failures are not a gate result.
+
+The first Nano Server boot passed the runtime checks but timed out before installing dependencies. A separate guest probe failed DNS and HTTPS to the public npm registry. Seed the isolated container from the private Bun cache created by the exact paired candidate build. Restore the cache's internal Windows junctions to their guest paths and use a frozen offline install. This changes dependency acquisition only, and does not copy an already installed `node_modules` or change the packaging gate.
+
+A follow-up guest verified DNS resolution and HTTP 200 from npm after passing the host default-route DNS resolvers to Docker for that container only. Use those resolvers for the next container's original frozen install; the completed cache archive is a fallback if a needed registry request still fails.

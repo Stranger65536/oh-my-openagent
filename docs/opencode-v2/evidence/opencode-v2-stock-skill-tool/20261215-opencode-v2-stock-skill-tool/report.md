@@ -1,0 +1,40 @@
+# Status: blocked | STOCK-SKILL-TOOL
+
+Stock OpenCode 2.5.1 can carry the explicit OmO `skill` result under the original call identity and preserve the tested native fallback. The candidate did not meet the permission-before-read requirement: the existing OmO discovery path attempted to read an unrelated host-denied skill during an allowed invocation. No production adapter or owner-test edit was retained. This is the explicit tool slice `issue-.6.2`, separate from native catalog registration.
+
+## Production delta and reproduction
+
+Implementation-only diff: empty. `baseline-final.json` matches all 17 paths byte-for-byte against the supplied roster ledger at `f2af21a30a6215302e484b5a220f908a3b0e7312`. `git diff --check` exited 0. The two `.superpowers/sdd/2026-12-15-opencode-2-5-1-stock-production/` input files were supplied by the parent, outside the ledger. All task-authored files live under `.omo/evidence/20261215-opencode-v2-stock-skill-tool/`.
+
+From the assigned worktree, after the frozen Bun install:
+
+```powershell
+$e = '.omo/evidence/20261215-opencode-v2-stock-skill-tool'
+$hostExe = '<temp>/opencode/omo-fanout-20261215/opencode-2.5.1/opencode.exe'
+bun build packages/omo-opencode/src/index.ts --outfile "$e/roster-server.js" --target=bun --format=esm --external=zod
+node "$e/drive.mjs" $hostExe "$e/roster-server.js" red
+bun build "$e/proof-plugin.ts" --outfile "$e/proof-server.js" --target=bun --format=esm --external=zod
+node "$e/drive.mjs" $hostExe "$e/proof-server.js" proof
+```
+
+Both probes are expected to exit 1 for different reasons. The first exposes the missing explicit OmO path; the second exposes the authority failure. The second bundle imports the existing V2 entry and OmO skill code from this worktree, and its additional registrations are fixture-only. It never registers or modifies a native skill catalog entry.
+
+## Stock host observations
+
+- **RED, `red-1117b1bf.json`:** both native controls return their expected native markers. With Sisyphus selected, the presented schema requires stock `id` and the explicit `{name,user_message}` call does not deliver the OmO marker.
+- **GREEN for transport and tested routing only, `proof-21ac4452.json`:** Sisyphus receives `skill` with required `name` and optional `user_message`; stock `build` and configured `qa-custom` receive `skill` with required `id`. Each row asserts one transcript tool part and one subsequent provider tool output with the original call ID. Enabled lanes also compare actual session, agent, message and call IDs with `tool.execute.after`. `qa-omo-only` returns OmO text; `qa-collision` returns OmO text for Sisyphus and native text for the custom agent. An unrelated native-only ID returns native text through fallback. Stock native deny and native fallback deny both remain errors. Explicit OmO disable denies even with a same-name native row; host denial and the `atlas`-only skill both return errors without sending either denied body to the provider. Turning `experimentalV2` off disposes the fixture registration, removes the Sisyphus contribution and restores stock invocation. Re-enable restores the explicit call. The settled native catalog stays at its original four synthetic IDs with no OmO entries.
+- **Authority FAIL, same receipt:** `call_skill_explicit` was allowed for `qa-omo-only`. The `unauthorized-read-attempt` event for that same call identifies `qa-denied-probe` with `EISDIR`, despite there being no permission request for `qa-denied-probe` in that call. Direct `call_skill_sentinel_deny` confirms permission assertion rejected `qa-denied-probe` before discovery with no read-attempt event. The sentinel is deliberately a directory at `SKILL.md`; its diagnostic proves entry to the file-read boundary, not that bytes were read from a directory. Separately, the `qa-agent` control has its `agent: atlas` restriction solely in the skill file's frontmatter. The resolver reads the file and reports that owner before rejecting; the body never reaches the model.
+
+### Why this candidate cannot ship
+
+`packages/omo-opencode/src/plugin/skill-context.ts:109-178` discovers and merges all configured sources. The [config entry loader](../../../packages/skills-loader-core/src/features/opencode-skill-loader/merger/config-skill-entry-loader.ts) calls `readSkillFileChecked` for a `from:` entry and parses its frontmatter and body together. [That read boundary](../../../packages/skills-loader-core/src/features/opencode-skill-loader/checked-skill-read.ts) uses `readFileSync` for a normal file. Asserting the requested name before `createSkillContext` and the matched name before V1 body extraction cannot prevent the preceding discovery reads of other entries. Omitting file-backed sources or hard-coding a bundled winner would change the existing precedence contract.
+
+The public seams are narrower than the discovery fix: [2.5.1 Promise tool, skill and permission declarations](https://github.com/anomalyco/opencode/tree/d98c6c183c72d0f9aa66108721b2a27c04936df2/packages/plugin/src/promise) and [native skill executor](https://github.com/anomalyco/opencode/blob/d98c6c183c72d0f9aa66108721b2a27c04936df2/packages/core/src/tool/plugin/skill.ts) were checked. `tool.transform` can wrap the native executor for the tested path; `session.context` can select the model-facing schema; `skill.list` reads native rows; `permission.assert` can deny the exact call. None of these controls makes OmO's `createSkillContext` discovery selective or authorization-aware. A production version needs an OmO resolver that can identify candidate precedence and policy from descriptors, then authorize before reading the selected body; the probe does not establish such a resolver. Stock host changes were not used.
+
+## Tests, isolation and remaining coverage
+
+- `owner-policy.txt`: 23 pass, 0 fail across the V2 roster, V1 runtime native routing and host authority, and skill disable config owners. `typecheck.txt`: 2,373 files, no errors. The owner tests cover existing resolver behavior, not a production V2 adapter that was never added.
+- `owner-rerun.txt`: all scoped OpenCode `opencode-v2`, `tools/skill`, export-shape and disable-config tests yielded 136 pass, 1 skip, 4 pre-existing `EPERM` failures in `tools/skill/skill-containment.test.ts` (project-root and nested symlink read, plus root and nested native fallback).
+- The first full `bun test` and focused run both failed in the preload (`npm ci` symlink `EEXIST` for vendored LSP; `full-baseline.txt` and `owner-baseline.txt`). The configured `bun run build:lsp-daemon` prerequisite subsequently passed. A fresh full `bun test` ran for 420 seconds and was terminated by the harness. `full-rerun.txt` contains the 15 completed failure entries: four abandoned-temp-root timeouts, two lazycodex shim symlink fixture failures, the legacy command audit, missing Codex QA reference, missing Senpi browser skill fixture, Windows sidecar parity, four remote/SDK consumer symlink fixture failures, and a native-auth generator audit timeout. No failed test was changed or suppressed.
+- The probe used the unchanged stock Windows binary with SHA-256 `d0861603553b7c5d247c7ade3b012cfada9214fd3d12b48dc43c64299e33b049`. Isolated HOME/USERPROFILE, APPDATA, XDG, TEMP/TMP and explicit DB path were applied to every host process. `debug paths db` matched only the isolated path; no private DB was opened or queried. The provider was a local loopback HTTP SSE server using a synthetic key; a random loopback server password was omitted from receipts. The runner restored the byte hashes of its two isolated config files, then removed the disposable sandbox and shut down both listeners. No real config, private service or project checkout was used for the probe. Receipts retain synthetic IDs, markers, hashes and sanitized excerpts; raw model inputs, credentials and authorization headers are omitted.
+- No production GREEN was claimed. Full OmO matching/aliases, native listing failure injection, versioned MCP/native resources, approval prompts, Code Mode and other harnesses were not established by these primary sessions. No PR, commit, push or Beads write was made.

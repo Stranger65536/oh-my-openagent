@@ -1,5 +1,5 @@
 import pc from "picocolors"
-import type { RunOptions, RunContext } from "./types"
+import type { RunOptions, RunContext, ServerConnection } from "./types"
 import { createEventState, processEvents, serializeError } from "./events"
 import { loadPluginConfig } from "../../plugin-config"
 import { createServerConnection } from "./server-connection"
@@ -17,6 +17,8 @@ import { createCliPostHog } from "../../shared/posthog"
 import { dispatchInternalPrompt, isInternalPromptDispatchAccepted } from "../../shared/prompt-async-gate"
 import { isAmbiguousPostDispatchPromptFailure } from "../../shared/prompt-failure-classifier"
 import { resolveRunnableRunAgent } from "./runnable-agent-resolver"
+import { V2RunClient } from "./v2-http"
+import { runV2 } from "./v2-run"
 
 export { resolveRunAgent }
 
@@ -62,11 +64,51 @@ export async function run(options: RunOptions): Promise<number> {
   try {
     const resolvedModel = resolveRunModel(options.model)
 
-    const { client, cleanup: serverCleanup } = await createServerConnection({
-      port: options.port,
-      attach: options.attach,
-      signal: abortController.signal,
-    })
+    const abortStartup = () => abortController.abort()
+    let connection: ServerConnection
+    process.on("SIGINT", abortStartup)
+    try {
+      connection = await createServerConnection({
+        port: options.port,
+        attach: options.attach,
+        signal: abortController.signal,
+        json: options.json,
+      })
+      if (abortController.signal.aborted && !(connection.client instanceof V2RunClient)) {
+        await connection.cleanup()
+        abortController.signal.throwIfAborted()
+      }
+    } catch (error) {
+      process.removeListener("SIGINT", abortStartup)
+      throw error
+    }
+    const { client, cleanup: serverCleanup } = connection
+
+    if (client instanceof V2RunClient) {
+      let cleanupError = ""
+      const outcome = await runV2(client, options, resolvedAgent, abortController, resolvedModel).finally(async () => {
+        try {
+          await serverCleanup()
+        } catch (error) {
+          cleanupError = `OpenCode cleanup failed: ${serializeError(error)}`
+          console.error(cleanupError)
+        } finally {
+          process.removeListener("SIGINT", abortStartup)
+        }
+      })
+      const { sessionId, messageCount } = outcome
+      const interrupted = abortController.signal.aborted
+      const cleanupFailedAfterSuccess = cleanupError.length > 0 && outcome.exitCode === 0
+      const exitCode = interrupted ? 130 : cleanupFailedAfterSuccess ? 1 : outcome.exitCode
+      const summary = interrupted ? "Run interrupted" : cleanupFailedAfterSuccess ? cleanupError : outcome.summary
+      const durationMs = Date.now() - startTime
+      if (options.onComplete && outcome.terminal && !interrupted && !cleanupFailedAfterSuccess) {
+        await executeOnCompleteHook({ command: options.onComplete, sessionId, exitCode, durationMs, messageCount })
+      }
+      jsonManager?.emitResult({ sessionId, success: exitCode === 0, durationMs, messageCount, summary: summary.slice(0, 200) })
+      return exitCode
+    }
+    process.removeListener("SIGINT", abortStartup)
 
     const cleanup = () => {
       serverCleanup()

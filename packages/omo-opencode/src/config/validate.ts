@@ -23,10 +23,12 @@ export type PluginConfigValidation = {
   readonly config: OhMyOpenCodeConfig
   /** A config file that exists could not be read or parsed, so its settings are missing from `config`. */
   readonly unreadable: boolean
+  readonly droppedValues: boolean
 }
 
 type LoadedConfigView = {
   readonly config: Partial<OhMyOpenCodeConfig>
+  readonly hasSchemaIssues: boolean
   readonly messages: readonly string[]
   readonly path: string
   readonly warnings: readonly string[]
@@ -71,6 +73,7 @@ function parseConfigView(view: OmoOpenCodeConfigView, homeDir: string | undefine
   const pruned = prunePluginView({ config: view.config, homeDir, keyPrefix: view.keyPrefix, path: view.path })
   return {
     config: parseConfig(pruned.config),
+    hasSchemaIssues: pruned.issues.length > 0,
     messages: schemaMessages(view.path, view.config, pruned.issues),
     path: view.path,
     warnings: pruned.warnings,
@@ -200,6 +203,7 @@ function migrateRalphLoopConfig(config: OhMyOpenCodeConfig): OhMyOpenCodeConfig 
 export function validatePluginConfig(
   directory: string,
   environment: OmoConfigEnv = process.env,
+  reportProviderError?: Parameters<typeof applyDisabledProviders>[1],
 ): PluginConfigValidation {
   const chain = loadOmoOpenCodeConfigChain(directory, environment)
   const homeDir = environment.HOME ?? environment.USERPROFILE
@@ -224,7 +228,10 @@ export function validatePluginConfig(
   const userConfig = parseConfig(
     prunePluginView({ config: chain.protectedUserView, homeDir, keyPrefix: "", path: "" }).config,
   )
-  const config = applyDisabledProviders(materializeAgentModelChains(protectUserFields(mergeViews(views), userConfig)))
+  const config = applyDisabledProviders(
+    materializeAgentModelChains(protectUserFields(mergeViews(views), userConfig)),
+    reportProviderError,
+  )
   warnLegacyUlwExecuteKey(chain.views)
   if (config.skills) {
     const owner = chain.views.findLast((view) => Object.hasOwn(view.config, "skills"))
@@ -260,5 +267,9 @@ export function validatePluginConfig(
     path: failing[0]?.path ?? firstFailingView?.path ?? firstView?.path ?? null,
     config: migrateRalphLoopConfig(migrateLegacyUlwExecuteKey(config)),
     unreadable: chain.diagnostics.some((diagnostic) => diagnostic.kind === "read" || diagnostic.kind === "parse"),
+    droppedValues:
+      warnings.length > 0 ||
+      views.some((view) => view.hasSchemaIssues) ||
+      chain.diagnostics.some((diagnostic) => diagnostic.kind === "validation"),
   }
 }

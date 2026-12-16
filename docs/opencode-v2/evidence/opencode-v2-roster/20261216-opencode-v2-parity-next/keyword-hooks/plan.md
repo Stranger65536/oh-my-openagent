@@ -1,0 +1,3 @@
+# Lane 13: keyword hooks
+
+Compare the clean artifact's user/assistant wire roles, guidance text, request effort and tool visibility against stock 2.5.1. Use the same synthetic prompts, loopback Responses endpoint and isolated HOME/XDG/DB/temp. In `probe-plugin.mjs`, register only public hooks. Test admission metadata, request-only system/messages/options, retries, reload by process restart and negative controls. In `verify-keywords.mjs`, check the host pins and host-reported DB path before sending prompts, capture sanitized wire/hook/history receipts, then verify the live aggregate/config fingerprints and cleanup. Record port boundaries and checksums in `report.md` and `SHA256SUMS`.

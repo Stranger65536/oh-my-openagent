@@ -7,7 +7,7 @@ import { generatePartId } from "../../features/hook-message-injector"
 import { isRealUserTextPart, isSyntheticOrInternalOnlyTextParts, log } from "../../shared"
 import { resolveSessionEventID } from "../../shared/event-session-id"
 import { isSystemDirective, removeSystemReminders } from "../../shared/system-directive"
-import { isNonOmoAgent, isPlannerAgent } from "./constants"
+import { isNonOmoAgent, isPlannerAgent, STOP_CONTINUATION_PATTERN, ULTRAWORK_CONTINUATION_MARKER } from "./constants"
 import type { DetectedKeyword } from "./detector"
 import { detectKeywordsWithType, extractPromptText, looksLikeSlashCommand } from "./detector"
 import { getUltraworkMessageForSource } from "./ultrawork"
@@ -15,7 +15,6 @@ import { getUltraworkSource, type UltraworkSource } from "./ultrawork/source-det
 
 const defaultModeUltraworkInjectedSessions = new Set<string>()
 const DEFAULT_MODE_ULTRAWORK_SESSION_CAP = 256
-const ULTRAWORK_CONTINUATION_MARKER = "<ultrawork-mode>active</ultrawork-mode>"
 
 type ExplicitUltraworkSession = {
   source: UltraworkSource
@@ -94,7 +93,7 @@ export function createKeywordDetectorHook(
       }
 
       if (looksLikeSlashCommand(promptText)) {
-        if (/^\s*\/stop-continuation(?:\s|$)/i.test(promptText)) {
+        if (STOP_CONTINUATION_PATTERN.test(promptText)) {
           explicitUltraworkSessions.delete(input.sessionID)
         }
         log(`[keyword-detector] Skipping slash command invocation`, { sessionID: input.sessionID })

@@ -1,4 +1,4 @@
-import type { CheckDefinition } from "../framework/types"
+import type { CheckDefinition, SystemInfo } from "../framework/types"
 import { CHECK_IDS, CHECK_NAMES } from "../framework/constants"
 import { checkSystem, gatherSystemInfo } from "./system"
 import { checkConfig } from "./config"
@@ -20,7 +20,7 @@ export { gatherSystemInfo, gatherToolsSummary }
 export { gatherCodexSummary }
 export { gatherEditionDistTags, resolveLatestVersion }
 
-export function getAllCheckDefinitions(): CheckDefinition[] {
+export function getAllCheckDefinitions(systemInfo?: Promise<SystemInfo>): CheckDefinition[] {
   return [
     { id: "browser-provider", name: "Browser Provider", check: checkBrowserProvider },
     {
@@ -32,7 +32,7 @@ export function getAllCheckDefinitions(): CheckDefinition[] {
     {
       id: CHECK_IDS.CONFIG,
       name: CHECK_NAMES[CHECK_IDS.CONFIG],
-      check: checkConfig,
+      check: async () => checkConfig((await systemInfo)?.opencodeVersion),
     },
     {
       id: CHECK_IDS.TUI_PLUGIN,

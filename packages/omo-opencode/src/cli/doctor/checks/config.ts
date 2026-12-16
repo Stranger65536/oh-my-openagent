@@ -14,6 +14,7 @@ interface ConfigValidationResult {
   config: OmoConfig | null
   errors: string[]
   warnings: readonly string[]
+  rosterConfigRejected: boolean
 }
 
 function toOmoConfig(config: OhMyOpenCodeConfig): OmoConfig {
@@ -42,8 +43,17 @@ function toOmoConfig(config: OhMyOpenCodeConfig): OmoConfig {
 
 function validateConfig(): ConfigValidationResult {
   const validation = validatePluginConfig(process.cwd())
+  const rosterConfigRejected = validation.unreadable || validation.droppedValues
   if (!validation.path) {
-    return { exists: false, path: null, valid: true, config: null, errors: [], warnings: validation.warnings }
+    return {
+      exists: false,
+      path: null,
+      valid: true,
+      config: null,
+      errors: [],
+      warnings: validation.warnings,
+      rosterConfigRejected,
+    }
   }
 
   return {
@@ -53,6 +63,7 @@ function validateConfig(): ConfigValidationResult {
     config: toOmoConfig(validation.config),
     errors: [...validation.messages],
     warnings: validation.warnings,
+    rosterConfigRejected,
   }
 }
 
@@ -110,8 +121,9 @@ function collectModelResolutionIssues(config: OmoConfig): DoctorIssue[] {
   return issues
 }
 
-export async function checkConfig(): Promise<CheckResult> {
+export async function checkConfig(opencodeVersion?: string | null): Promise<CheckResult> {
   const validation = validateConfig()
+  const previewRejectsConfig = opencodeVersion?.startsWith("2.") === true && validation.rosterConfigRejected
   const issues: DoctorIssue[] = []
   const homeDir = process.env.HOME ?? process.env.USERPROFILE ?? process.cwd()
   const legacyWarning = legacyConfigLeftoverWarning(
@@ -124,11 +136,21 @@ export async function checkConfig(): Promise<CheckResult> {
   issues.push(
     ...validation.warnings.map((warning) => ({
       title: warning,
-      description: "The rest of that file still applies; fix or remove this value to use it.",
+      description: previewRejectsConfig
+        ? "Fix or remove this value before reloading the preview configuration."
+        : "The rest of that file still applies; fix or remove this value to use it.",
       severity: "warning" as const,
       affects: ["configuration"],
     })),
   )
+  if (previewRejectsConfig) {
+    issues.push({
+      title: "OpenCode 2 preview cannot apply this configuration",
+      description: "If enabled, the roster uses its last accepted configuration or starts without OmO agents.",
+      severity: "warning",
+      affects: ["agent roster"],
+    })
+  }
 
   if (!validation.exists) {
     return {

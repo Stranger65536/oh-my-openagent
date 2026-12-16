@@ -1,9 +1,10 @@
 /// <reference types="bun-types" />
 
 import { afterEach, beforeEach, describe, expect, it } from "bun:test"
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { pathToFileURL } from "node:url"
 
 import type { PluginInfo } from "./system-plugin"
 import { getPluginInfo } from "./system-plugin"
@@ -87,6 +88,77 @@ describe("getPluginInfo - tuple plugin entries", () => {
     expect(info.entry).toEqual(["oh-my-openagent@3.11.0", { verbose: true }])
     expect(info.pinnedVersion).toBe("3.11.0")
     expect(info.isPinned).toBe(true)
+  })
+})
+
+describe("getPluginInfo - OpenCode 2 plugin entries", () => {
+  it("identifies native local directory entries by their package manifest", () => {
+    // given
+    const testConfigDir = createTestConfigDir()
+    process.env.OPENCODE_CONFIG_DIR = testConfigDir
+    const foreign = join(testConfigDir, "oh-my-openagent-looking-directory")
+    const local = join(testConfigDir, "local preview")
+    mkdirSync(foreign)
+    mkdirSync(local)
+    writeFileSync(join(foreign, "package.json"), JSON.stringify({ name: "foreign-plugin" }))
+    writeFileSync(join(local, "package.json"), JSON.stringify({ name: "oh-my-openagent" }))
+    const localEntry = pathToFileURL(local).href
+    writeFileSync(
+      join(testConfigDir, "opencode.json"),
+      JSON.stringify({
+        plugins: [pathToFileURL(foreign).href, { package: localEntry, options: { experimentalV2: true } }],
+      }),
+    )
+
+    // when
+    const info = getPluginInfo("2.5.1")
+
+    // then
+    expect(info).toMatchObject({ entry: localEntry, registered: true, isLocalDev: true, isPinned: false })
+  })
+
+  it.each([
+    "oh-my-openagent@3.11.0",
+    { package: "oh-my-openagent@3.11.0", options: { experimentalV2: true } },
+  ])("recognizes a pinned plugin declared using %j only on V2", (entry) => {
+    // given
+    const testConfigDir = createTestConfigDir()
+    process.env.OPENCODE_CONFIG_DIR = testConfigDir
+    writeFileSync(
+      join(testConfigDir, "opencode.json"),
+      JSON.stringify({ plugins: [null, { package: "unrelated-plugin" }, entry] }),
+    )
+
+    // when
+    const v2 = getPluginInfo("2.5.1")
+    const v1 = getPluginInfo("1.19.3")
+
+    // then
+    expect(v2.registered).toBe(true)
+    expect(v2.pinnedVersion).toBe("3.11.0")
+    expect(v2.isPinned).toBe(true)
+    expect(v1.registered).toBe(false)
+  })
+
+  it.each([
+    { plugin: {} },
+    { plugin: [null, ["oh-my-openagent@3.10.0", []]] },
+    { plugins: [{ package: "oh-my-openagent@3.10.0", options: [] }] },
+  ])("does not let invalid config %j hide a valid native entry", (invalid) => {
+    // given
+    const testConfigDir = createTestConfigDir()
+    process.env.OPENCODE_CONFIG_DIR = testConfigDir
+    writeFileSync(
+      join(testConfigDir, "opencode.json"),
+      JSON.stringify({ ...invalid, plugins: [...(invalid.plugins ?? []), "oh-my-openagent@3.11.0"] }),
+    )
+
+    // when
+    const info = getPluginInfo("2.5.1")
+
+    // then
+    expect(info.registered).toBe(true)
+    expect(info.pinnedVersion).toBe("3.11.0")
   })
 })
 

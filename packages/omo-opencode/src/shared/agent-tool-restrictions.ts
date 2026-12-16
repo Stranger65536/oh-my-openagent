@@ -1,5 +1,14 @@
 import { stripInvisibleAgentCharacters } from "./agent-display-names"
 
+export const TASK_DENIED_SUBAGENT_KEYS = [
+  "librarian",
+  "explore",
+  "oracle",
+  "multimodal-looker",
+  "metis",
+  "momus",
+] as const
+
 /**
  * Agent tool restrictions for session.prompt calls.
  * OpenCode SDK's session.prompt `tools` parameter expects boolean values.
