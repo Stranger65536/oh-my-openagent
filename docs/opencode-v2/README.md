@@ -11,7 +11,11 @@ Implemented and reviewed in this branch:
 - Preview roster and config/model policy, including `doctor` preview updates and V1 regression controls.
 - JSON error recovery for completed ordinary-text tool results, with V1 exclusions, exact reminder, idempotency, validator gating, `disabled_hooks` support, cleanup, and isolated stock 2.5.1 host QA.
 - Write-existing-file guard for native `read`/`write`: unread-overwrite denial, one-use same-session Read grants, fresh files, `.omo` exemption, disabled/preview-off controls and native edit policy enforcement. Explicit `overwrite` parity is host-blocked because stock 2.5.1 drops the undeclared flag before `execute.before`; the guard safely denies and preserves bytes. The guard is a preflight outside the native mutation lock.
-- Headless OmO `run` V2 path using public HTTP: owned startup and authenticated attach, session create/resume, prompt admission, paginated transcript reconciliation, JSON result/exit status, startup/interrupt handling, port retry and V1 fallback. Stock interruption is session-wide, and full child/todo/streaming parity remains open.
+- Public keyword/request hooks (HOK-01 preview) using stock `session.hook("prompt")`/`session.hook("context")`: V1 ultrawork/Team Mode guidance, intact stored text, restart-active metadata, origin agent/model eligibility, skill-attachment and rewritten-human handling, config/hook opt-outs and cleanup. Stock 2.5.1 QA passed 14 checks across six profiles; full compaction/stop/child/provider policy remains open.
+- Bounded search compatibility (`TOOL-01` preview) using public `tool.transform` around native `glob`/`grep`: V1 schemas, output modes, `head_limit`, hidden defaults, formatting, UTF-8 row budgets and error mapping while preserving native authorization. Stock 2.5.1 QA passed 38 tool calls including four native denials; results beyond the native 100-item cap, exact ordering and live cancellation remain open.
+- Additive V2 TUI preview: opt-in sidebar/status/panel contributions, F7 and `/omo-panel`, session-scoped execution toasts, unlinked `/omo-side`/`/omo-side-back` conversations with refreshed parent policy and selection checks, cleanup, and preserved preview notice/native picker/`/btw`/headless mode. Full bounded `/btw` context, attachments/drafts, retention and live OmO job/goal state remain open.
+- Headless OmO `run` V2 path using public HTTP: owned startup and authenticated attach, session create/resume, prompt admission, paginated transcript reconciliation, structured `--json --verbose` progress, background/descendant/todo/continuation completion, interrupt reconciliation, JSON result/exit status, port retry and V1 fallback. Stock interruption is session-wide, public activity reads are not atomic, and config/OAuth/full child-lifetime parity remains open.
+- Packaging qualification evidence for the unchanged three-file gate on pinned Bun 1.4.4: 27/27 twice on Ubuntu WSL2 and once in the pinned Windows Nano Server Hyper-V container, with intermittent native Windows 15 s pack-deadline timeouts on the same materialized input. Independent runner, fresh platform payload builds and release qualification remain open.
 
 Verified evidence is summarized in [parity-matrix.md](parity-matrix.md) and the snapshots under [evidence/](evidence/).
 
@@ -22,9 +26,10 @@ Major required parity rows remain pending or host-blocked, including:
 - OmO delegation (`task`, background output/cancel) and durable child lifecycle.
 - Explicit OmO `skill` tool, native skill/command precedence and collision-safe publication.
 - Final MCP policy veto, skill-owned MCPs and broader MCP/browser integration.
-- Remaining hooks, fallbacks, compaction/continuation, durable plans, goals, teams, monitor and cutover.
-- Full OmO TUI behavior (live jobs/goals, child navigation, bounded context for `/btw`).
-- Release qualification: full package gate, independent Windows runner, Linux/macOS packaging and rollback, and published fork distribution.
+- Remaining hooks, fallbacks, keyword lifecycle/stop/compaction, durable plans, goals, teams, monitor and cutover.
+- Full OmO TUI behavior (live jobs/goals, bounded context/attachments for `/btw`, retention and cancellation).
+- Search behavior beyond native caps/ordering/live cancellation, and headless CLI config/OAuth plus cross-host child completion.
+- Release qualification: independent Windows runner, fresh Linux/macOS packaging and rollback, and published fork distribution.
 
 See [parity-matrix.md](parity-matrix.md) for the current evidence map and exact blockers.
 
@@ -39,7 +44,7 @@ These snapshots are documentation only. Local usernames, absolute home/worktree 
 
 ## Key source locations
 
-- `packages/omo-opencode/src/opencode-v2/` — V2 preview entry, roster, JSON recovery, write guard and TUI entry.
+- `packages/omo-opencode/src/opencode-v2/` — V2 preview entry, roster, JSON recovery, write guard, keyword hooks, search compatibility and TUI preview.
 - `packages/omo-opencode/src/cli/run/` — headless `run` CLI with V1 and V2 paths.
 - `packages/omo-opencode/src/cli/doctor/` — preview-aware diagnostics.
 - `packages/omo-opencode/src/hooks/json-error-recovery/` — shared V1 JSON recovery constants and hook.

@@ -2,6 +2,8 @@ export const CODE_BLOCK_PATTERN = /```[\s\S]*?```/g
 export const INLINE_CODE_PATTERN = /`[^`]+`/g
 // `ulw-plan`, `ulw-research` and other ulw-* skill names are not the ultrawork keyword.
 export const ULTRAWORK_PATTERN = /\b(?:ultrawork|ulw(?!-\w))\b/i
+export const ULTRAWORK_CONTINUATION_MARKER = "<ultrawork-mode>active</ultrawork-mode>"
+export const STOP_CONTINUATION_PATTERN = /^\s*\/stop-continuation(?:\s|$)/i
 
 import type { KeywordType } from "../../config/schema/keyword-detector"
 import { getUltraworkMessage, isPlannerAgent, isNonOmoAgent } from "./ultrawork"

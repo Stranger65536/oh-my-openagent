@@ -2,7 +2,9 @@ import * as Plugin from "@opencode/plugin/promise/plugin"
 
 import { log } from "../shared/logger"
 import { registerJsonErrorRecovery } from "./json-error-recovery"
+import { registerKeywordHooks } from "./keyword-hooks"
 import { readRosterConfig, registerAgents } from "./register-agents"
+import { registerSearchCompatibility } from "./search-compatibility"
 import { OPENCODE_V2_NOTICE_MESSAGE } from "./startup-notice"
 import { registerWriteExistingFileGuard } from "./write-existing-file-guard"
 
@@ -27,9 +29,13 @@ export const opencodeV2Server = Plugin.define({
       if (cleanupJsonErrorRecovery) cleanups.push(cleanupJsonErrorRecovery)
       const cleanupWriteGuard = await registerWriteExistingFileGuard(context, hookConfig)
       if (cleanupWriteGuard) cleanups.push(cleanupWriteGuard)
+      const cleanupKeywordHooks = await registerKeywordHooks(context, hookConfig)
+      if (cleanupKeywordHooks) cleanups.push(cleanupKeywordHooks)
+      const cleanupSearch = await registerSearchCompatibility(context, hookConfig)
+      if (cleanupSearch) cleanups.push(cleanupSearch)
       log(
         config
-          ? "[opencode-v2] roster preview loaded; OmO tools and workflow hooks are unavailable"
+          ? "[opencode-v2] preview loaded; most OmO tools and workflow hooks are unavailable"
           : "[opencode-v2] roster preview waiting for a valid OmO config",
       )
       return cleanup

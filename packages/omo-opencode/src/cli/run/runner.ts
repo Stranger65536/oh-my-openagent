@@ -74,25 +74,41 @@ export async function run(options: RunOptions): Promise<number> {
         signal: abortController.signal,
         json: options.json,
       })
-      if (abortController.signal.aborted) {
+      if (abortController.signal.aborted && !(connection.client instanceof V2RunClient)) {
         await connection.cleanup()
         abortController.signal.throwIfAborted()
       }
-    } finally {
+    } catch (error) {
       process.removeListener("SIGINT", abortStartup)
+      throw error
     }
     const { client, cleanup: serverCleanup } = connection
 
     if (client instanceof V2RunClient) {
-      const outcome = await runV2(client, options, resolvedAgent, resolvedModel).finally(serverCleanup)
-      const { exitCode, sessionId, messageCount, summary } = outcome
+      let cleanupError = ""
+      const outcome = await runV2(client, options, resolvedAgent, abortController, resolvedModel).finally(async () => {
+        try {
+          await serverCleanup()
+        } catch (error) {
+          cleanupError = `OpenCode cleanup failed: ${serializeError(error)}`
+          console.error(cleanupError)
+        } finally {
+          process.removeListener("SIGINT", abortStartup)
+        }
+      })
+      const { sessionId, messageCount } = outcome
+      const interrupted = abortController.signal.aborted
+      const cleanupFailedAfterSuccess = cleanupError.length > 0 && outcome.exitCode === 0
+      const exitCode = interrupted ? 130 : cleanupFailedAfterSuccess ? 1 : outcome.exitCode
+      const summary = interrupted ? "Run interrupted" : cleanupFailedAfterSuccess ? cleanupError : outcome.summary
       const durationMs = Date.now() - startTime
-      if (options.onComplete && outcome.terminal) {
+      if (options.onComplete && outcome.terminal && !interrupted && !cleanupFailedAfterSuccess) {
         await executeOnCompleteHook({ command: options.onComplete, sessionId, exitCode, durationMs, messageCount })
       }
-      jsonManager?.emitResult({ sessionId, success: exitCode === 0, durationMs, messageCount, summary })
+      jsonManager?.emitResult({ sessionId, success: exitCode === 0, durationMs, messageCount, summary: summary.slice(0, 200) })
       return exitCode
     }
+    process.removeListener("SIGINT", abortStartup)
 
     const cleanup = () => {
       serverCleanup()

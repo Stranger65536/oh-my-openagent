@@ -44,6 +44,17 @@ export function detectKeywordsWithType(
   disabledKeywords?: ReadonlyArray<KeywordType>,
   enabledExpansions?: ReadonlyArray<KeywordType>,
 ): DetectedKeyword[] {
+  return matchKeywordDetectors(text, disabledKeywords, enabledExpansions).map(({ type, message }) => ({
+    type,
+    message: resolveMessage(message, agentName, modelID),
+  }))
+}
+
+export function matchKeywordDetectors(
+  text: string,
+  disabledKeywords?: ReadonlyArray<KeywordType>,
+  enabledExpansions?: ReadonlyArray<KeywordType>,
+) {
   const textWithoutCode = removeCodeBlocks(text)
   const disabled = new Set<KeywordType>(disabledKeywords ?? [])
   // Intersection rule: combo requires BOTH base keywords enabled
@@ -52,18 +63,9 @@ export function detectKeywordsWithType(
   }
   // Allowlist: if enabledExpansions is set, only those types fire
   const allowlist = enabledExpansions ? new Set<KeywordType>(enabledExpansions) : null
-  return KEYWORD_DETECTORS.map(({ type, pattern, message }) => ({
-    matches: pattern.test(textWithoutCode),
-    type,
-    message: resolveMessage(message, agentName, modelID),
-  }))
-    .filter((result) => {
-      if (!result.matches) return false
-      if (allowlist && !allowlist.has(result.type)) return false
-      if (disabled.has(result.type)) return false
-      return true
-    })
-    .map(({ type, message }) => ({ type, message }))
+  return KEYWORD_DETECTORS.filter(({ type, pattern }) =>
+    pattern.test(textWithoutCode) && !disabled.has(type) && (!allowlist || allowlist.has(type)),
+  )
 }
 
 export function extractPromptText(parts: Array<{ type: string; text?: string; synthetic?: boolean }>): string {

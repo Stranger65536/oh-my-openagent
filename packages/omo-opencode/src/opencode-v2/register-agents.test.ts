@@ -4,15 +4,16 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { Agent, Model, Provider, type Plugin } from "@opencode/plugin"
 import type { AgentEditor } from "@opencode/plugin/promise/agent"
-import { CallID, type ToolHooks } from "@opencode/plugin/promise/tool"
+import { CallID, type Info, type ToolHooks } from "@opencode/plugin/promise/tool"
 import { JSON_ERROR_REMINDER } from "../hooks/json-error-recovery"
 import { opencodeV2Server } from "./server-entry"
+import { createSessionHookTestHost } from "./session-hook-test-host"
 import { createToolHookTestHost } from "./tool-hook-test-host"
 
 const availableModel = Model.Info.default(Provider.ID.make("fixture"), Model.ID.make("worker"))
 type AfterEvent = ToolHooks["execute.after"]
 
-function createHost(directory: string, models = [availableModel], defaultAgent = "custom") {
+function createHost(directory: string, models = [availableModel], defaultAgent = "custom", nativeTools: Info[] = []) {
   const native = Agent.Info.default(Agent.ID.make("explore"))
   const nativeMode = defaultAgent === "explore" ? "primary" : "subagent"
   const custom = Agent.Info.default(Agent.ID.make("custom"))
@@ -26,7 +27,7 @@ function createHost(directory: string, models = [availableModel], defaultAgent =
   let catalog = models
   let notify: ((event: { type: string; location: { directory: string } }) => void) | undefined
   let finishRefresh: (() => void) | undefined
-  const tools = createToolHookTestHost()
+  const tools = createToolHookTestHost(nativeTools)
   const reload = () => {
     const agents = new Map<string, ReturnType<AgentEditor["list"]>[number]>([
       ["explore", { ...structuredClone(native), mode: nativeMode }],
@@ -51,6 +52,7 @@ function createHost(directory: string, models = [availableModel], defaultAgent =
     roster = [...agents.values()]
   }
   const ctx = {
+    app: { version: "2.5.1" },
     options: { experimentalV2: true },
     location: { directory },
     agent: {
@@ -80,6 +82,7 @@ function createHost(directory: string, models = [availableModel], defaultAgent =
       },
     },
     tool: tools.tool,
+    session: createSessionHookTestHost().session,
     event: {
       async *subscribe({ signal }: { signal: AbortSignal }) {
         while (!signal.aborted) {
@@ -345,6 +348,41 @@ describe("OpenCode 2 preview roster", () => {
 })
 
 describe("OpenCode 2 preview tool hook", () => {
+  test.each([
+    { label: "enabled", preview: true, config: {}, active: ["glob", "grep"] },
+    { label: "disabled", preview: true, config: { disabled_hooks: ["search-compatibility"] }, active: [] },
+    { label: "grep disabled", preview: true, config: { disabled_tools: ["grep"] }, active: ["glob"] },
+    { label: "invalid config", preview: true, config: { disabled_tools: "grep" }, active: [] },
+    { label: "preview off", preview: false, config: {}, active: [] },
+    { label: "unsupported host", preview: true, version: "2.6.0", config: {}, active: [] },
+  ])("wraps only enabled search tools and restores them on unload: $label", async ({ preview, config, version, active }) => {
+    const fixture = project()
+    writeFileSync(fixture.configFile, JSON.stringify({ "[opencode]": config }))
+    const stock = ["glob", "grep"].map((name): Info => ({
+      name,
+      description: name,
+      options: { codemode: false },
+      input: { type: "object" },
+      output: { type: "array", items: { type: "object" } },
+      execute: async () => ({ output: [] }),
+    }))
+    const host = createHost(fixture.directory, [availableModel], "custom", stock)
+
+    const cleanup = await opencodeV2Server.setup({
+      ...host.ctx,
+      app: { ...host.ctx.app, version: version ?? host.ctx.app.version },
+      options: { experimentalV2: preview },
+    })
+    try {
+      const transformed = host.tools.snapshot()
+      expect(stock.filter((tool) => transformed.get(tool.name)?.execute !== tool.execute).map((tool) => tool.name))
+        .toEqual(active)
+    } finally {
+      await cleanup?.()
+    }
+    expect([...host.tools.snapshot().values()].map((tool) => tool.execute)).toEqual(stock.map((tool) => tool.execute))
+  })
+
   test.each([
     { label: "enabled", experimentalV2: true, disabledHooks: [], active: true },
     { label: "disabled", experimentalV2: true, disabledHooks: ["json-error-recovery"], active: false },

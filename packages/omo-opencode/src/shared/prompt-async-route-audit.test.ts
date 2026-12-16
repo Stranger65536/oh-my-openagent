@@ -35,6 +35,7 @@ const PROMPT_GATE_FILES = new Set([
   PROMPT_GATE_FILE,
   path.join(WORKSPACE_ROOT, "packages", "utils", "src", "prompt-async-gate.ts"),
 ])
+const TUI_SIDE_SESSION_FILE = path.join(SOURCE_ROOT, "opencode-v2", "tui-side-session.ts")
 const RAW_PROMPT_ALLOWLIST = new Map<string, string>([
   [
     path.join(SOURCE_ROOT, "plugin", "event.ts"),
@@ -249,8 +250,35 @@ async function parseSnippet(contents: string): Promise<ts.SourceFile> {
   return sourceFile
 }
 
-function detectRawPromptInSourceFile(sourceFile: ts.SourceFile): boolean {
+function isValidatedSidePrompt(node: ts.Node, sourceFile: ts.SourceFile): boolean {
+  const call = node.parent
+  if (!ts.isCallExpression(call) || call.expression !== node) return false
+  if (call.getText(sourceFile).replace(/\s/g, "") !==
+    'session.prompt({sessionID:side.id,text:question,delivery:"queue"})') return false
+  const awaited = call.parent
+  if (!ts.isAwaitExpression(awaited)) return false
+  const statement = awaited.parent
+  if (!ts.isExpressionStatement(statement) || !ts.isBlock(statement.parent)) return false
+  const statements = statement.parent.statements
+  const callIndex = statements.indexOf(statement)
+  const guard = statements[callIndex - 1]
+  if (!guard || !ts.isIfStatement(guard) || guard.elseStatement || !ts.isBlock(guard.thenStatement)) return false
+  const exit = guard.thenStatement.statements.at(-1)
+  if (!exit || !ts.isReturnStatement(exit) ||
+    guard.expression.getText(sourceFile).replace(/\s/g, "") !== "!isFreshSideSession(side,parent)") return false
+  return statements.slice(0, callIndex).some((candidate) =>
+    ts.isVariableStatement(candidate) && candidate.declarationList.declarations.some((declaration) => {
+      const initializer = declaration.initializer
+      return ts.isIdentifier(declaration.name) && declaration.name.text === "side" &&
+        initializer !== undefined && ts.isAwaitExpression(initializer) && ts.isCallExpression(initializer.expression) &&
+        initializer.expression.expression.getText(sourceFile) === "session.create"
+    }))
+}
+
+function detectRawPromptInSourceFile(sourceFile: ts.SourceFile, filePath?: string): boolean {
   let detected = false
+  // Only the guarded first user turn may bypass the V1 gate, once, in this source file.
+  let allowSidePrompt = filePath === TUI_SIDE_SESSION_FILE
 
   const visit = (node: ts.Node): void => {
     if (detected) {
@@ -258,7 +286,9 @@ function detectRawPromptInSourceFile(sourceFile: ts.SourceFile): boolean {
     }
 
     const isRawPromptAccess = isRawPromptPropertyAccess(node) && !isTypeofPromptCheck(node)
-    if (isRawPromptAccess || isPromptBindingPattern(node) || isReflectApplyPromptCall(node)) {
+    if (isRawPromptAccess && allowSidePrompt && isValidatedSidePrompt(node, sourceFile)) {
+      allowSidePrompt = false
+    } else if (isRawPromptAccess || isPromptBindingPattern(node) || isReflectApplyPromptCall(node)) {
       detected = true
       return
     }
@@ -270,8 +300,8 @@ function detectRawPromptInSourceFile(sourceFile: ts.SourceFile): boolean {
   return detected
 }
 
-async function detectRawPromptInSnippet(contents: string): Promise<boolean> {
-  return detectRawPromptInSourceFile(await parseSnippet(contents))
+async function detectRawPromptInSnippet(contents: string, filePath?: string): Promise<boolean> {
+  return detectRawPromptInSourceFile(await parseSnippet(contents), filePath)
 }
 
 function objectLiteralHasQueueBehavior(node: ts.ObjectLiteralExpression, sourceFile: ts.SourceFile): boolean {
@@ -393,6 +423,25 @@ describe("production prompt injection routes", () => {
     expect(detected).toBe(true)
   })
 
+  test.each(["parent", "side"])("#given the side-session source #when another raw prompt route is added #then the audit flags it (%s)", async (target) => {
+    // given
+    const contents = await readFile(TUI_SIDE_SESSION_FILE, "utf8")
+    const extraRoute = target === "parent"
+      ? "await session.prompt({ sessionID: parentID })"
+      : `if (!isFreshSideSession(side, parent)) { return }
+         await session.prompt({ sessionID: side.id, text: question, delivery: "queue" })`
+    const source = contents.replace(
+      'await session.prompt({ sessionID: side.id, text: question, delivery: "queue" })',
+      (call) => `${call}\n${extraRoute}`,
+    )
+
+    // when
+    const detected = await detectRawPromptInSnippet(source, TUI_SIDE_SESSION_FILE)
+
+    // then
+    expect(detected).toBe(true)
+  })
+
   test("#given indirect dispatchInternalPrompt options #when audit scans snippet #then it is flagged", async () => {
     // given
     const snippet = `
@@ -407,7 +456,7 @@ await dispatchInternalPrompt(options)
     expect(offenders).toEqual([3])
   })
 
-  test("#given production TypeScript sources #when prompt routes are audited #then only the shared gate may call raw OpenCode prompt APIs", async () => {
+  test("#given production TypeScript sources #when prompt routes are audited #then only the gate and guarded side prompt may call raw OpenCode prompt APIs", async () => {
     // given
     const files = [...(await listSourceFiles(SOURCE_ROOT)), ...(await listPackageSourceFiles())]
     const candidates = await Promise.all(
@@ -431,7 +480,7 @@ await dispatchInternalPrompt(options)
       if (!sourceFile) {
         throw new Error(`TypeScript did not parse ${filePath}`)
       }
-      if (detectRawPromptInSourceFile(sourceFile)) {
+      if (detectRawPromptInSourceFile(sourceFile, filePath)) {
         offenders.push(relativeSourcePath(filePath))
       }
     }

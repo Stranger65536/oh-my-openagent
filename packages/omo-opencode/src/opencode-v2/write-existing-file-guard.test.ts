@@ -5,6 +5,7 @@ import { dirname, join, resolve } from "node:path"
 import { Agent, type Plugin } from "@opencode/plugin"
 import { CallID, Error as ToolError, type Result, type ToolHooks } from "@opencode/plugin/promise/tool"
 import { opencodeV2Server } from "./server-entry"
+import { createSessionHookTestHost } from "./session-hook-test-host"
 import { createToolHookTestHost } from "./tool-hook-test-host"
 
 type BeforeEvent = ToolHooks["execute.before"]
@@ -29,9 +30,11 @@ async function fixture(
   )
   const tools = createToolHookTestHost()
   const context = {
+    app: { version: "2.5.1" },
     options: { experimentalV2: options.experimentalV2 ?? true },
     location: { directory, ...(options.sandbox ? { workspaceID: "wrk_fixture" } : {}) },
     tool: tools.tool,
+    session: createSessionHookTestHost().session,
     agent: {
       async transform() {
         return { async dispose() {} }
