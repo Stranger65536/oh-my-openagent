@@ -69,6 +69,8 @@ async function runWithAbortableTimeout<T>(
   }
 }
 
+type SessionManagerToolContext = Pick<PluginInput, "directory"> & Partial<Pick<PluginInput, "client" | "serverUrl">>
+
 type SessionManagerToolDeps = {
   getAllSessions: typeof getAllSessions
   getMainSessions: typeof getMainSessions
@@ -102,7 +104,7 @@ const defaultSessionManagerToolDeps: SessionManagerToolDeps = {
 }
 
 export function createSessionManagerTools(
-  ctx: PluginInput,
+  ctx: SessionManagerToolContext,
   deps: Partial<SessionManagerToolDeps> = {},
 ): Record<string, ToolDefinition> {
   const resolvedDeps: SessionManagerToolDeps = {

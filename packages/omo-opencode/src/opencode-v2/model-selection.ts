@@ -7,7 +7,10 @@ import { isProviderDisabled } from "../shared/disabled-providers"
 import { log } from "../shared/logger"
 import { readRosterConfig } from "./register-agents"
 
-function configuredSelection(event: SessionModelResolve, config: OhMyOpenCodeConfig | undefined) {
+export function configuredModelSelection(
+  event: SessionModelResolve,
+  config: OhMyOpenCodeConfig | undefined,
+): { id: string; variant?: string } | undefined {
   const { agent, model } = event
   if (!config?.agents || !Object.hasOwn(config.agents, agent)) return
   if (migrateDisabledAgents(config.disabled_agents).includes(agent)) return
@@ -26,8 +29,16 @@ function configuredSelection(event: SessionModelResolve, config: OhMyOpenCodeCon
   if (raw !== undefined && ref?.providerID !== model.providerID) return
   const id = ref?.modelID ?? model.id
   const variant = override.reasoning ?? inherited?.reasoning ?? override.variant ?? ref?.variant ?? inherited?.variant
-  if (id === model.id && (variant === undefined || variant === model.variant)) return
   return { id, variant }
+}
+
+function configuredSelection(event: SessionModelResolve, config: OhMyOpenCodeConfig | undefined) {
+  const selection = configuredModelSelection(event, config)
+  if (!selection) return
+  const { id, variant } = selection
+  const { model } = event
+  if (id === model.id && (variant === undefined || variant === model.variant)) return
+  return selection
 }
 
 export async function registerModelSelection(ctx: Plugin.Context): Promise<Plugin.Cleanup> {

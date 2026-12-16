@@ -2,24 +2,10 @@ import type { SessionInfo, SessionMessage, SearchResult } from "./types"
 import { forEachSessionMessagePage, getSessionInfo } from "./storage"
 import { describeSessionError, formatSkippedSessions, type SkippedSession } from "./session-error"
 
-export async function formatSessionList(sessionIDs: string[], signal?: AbortSignal): Promise<string> {
-  if (sessionIDs.length === 0) {
-    return "No sessions found."
-  }
-
-  const skipped: SkippedSession[] = []
-  const reads = await Promise.all(
-    sessionIDs.map((id) =>
-      getSessionInfo(id, signal).catch((error: unknown) => {
-        // A cancelled call is not an unreadable session: let the abort end the whole list.
-        signal?.throwIfAborted()
-        skipped.push({ id, reason: describeSessionError(error) })
-        return null
-      }),
-    ),
-  )
-  const infos = reads.filter((info): info is SessionInfo => info !== null)
-
+export function formatSessionInfoList(
+  infos: SessionInfo[],
+  skipped: readonly SkippedSession[] = [],
+): string {
   if (infos.length === 0) {
     return `No valid sessions found.${formatSkippedSessions(skipped)}`
   }
@@ -49,6 +35,26 @@ export async function formatSessionList(sessionIDs: string[], signal?: AbortSign
   const separator = "|" + colWidths.map((w) => "-".repeat(w + 2)).join("|") + "|"
 
   return [formatRow(headers), separator, ...rows.map(formatRow)].join("\n") + formatSkippedSessions(skipped)
+}
+
+export async function formatSessionList(sessionIDs: string[], signal?: AbortSignal): Promise<string> {
+  if (sessionIDs.length === 0) {
+    return "No sessions found."
+  }
+
+  const skipped: SkippedSession[] = []
+  const reads = await Promise.all(
+    sessionIDs.map((id) =>
+      getSessionInfo(id, signal).catch((error: unknown) => {
+        // A cancelled call is not an unreadable session: let the abort end the whole list.
+        signal?.throwIfAborted()
+        skipped.push({ id, reason: describeSessionError(error) })
+        return null
+      }),
+    ),
+  )
+  const infos = reads.filter((info): info is SessionInfo => info !== null)
+  return formatSessionInfoList(infos, skipped)
 }
 
 export function formatSessionMessages(
@@ -132,6 +138,17 @@ export function formatSearchResults(results: SearchResult[]): string {
   return lines.join("\n")
 }
 
+export function sessionMatchesDateRange(info: SessionInfo, fromDate?: string, toDate?: string): boolean {
+  if (!fromDate && !toDate) return true
+  if (!info.last_message) return false
+
+  const from = fromDate ? new Date(fromDate) : null
+  const to = toDate ? new Date(toDate) : null
+  if (from && info.last_message < from) return false
+  if (to && info.last_message > to) return false
+  return true
+}
+
 export async function filterSessionsByDate(
   sessionIDs: string[],
   fromDate?: string,
@@ -140,21 +157,31 @@ export async function filterSessionsByDate(
 ): Promise<string[]> {
   if (!fromDate && !toDate) return sessionIDs
 
-  const from = fromDate ? new Date(fromDate) : null
-  const to = toDate ? new Date(toDate) : null
-
   const results: string[] = []
   for (const id of sessionIDs) {
     signal?.throwIfAborted()
     const info = await getSessionInfo(id, signal)
-    if (!info || !info.last_message) continue
-
-    if (from && info.last_message < from) continue
-    if (to && info.last_message > to) continue
-
+    if (!info || !sessionMatchesDateRange(info, fromDate, toDate)) continue
     results.push(id)
   }
 
+  return results
+}
+
+export function searchSessionMessages(
+  sessionID: string,
+  messages: SessionMessage[],
+  query: string,
+  caseSensitive = false,
+  maxResults?: number,
+): SearchResult[] {
+  const results: SearchResult[] = []
+  const searchQuery = caseSensitive ? query : query.toLowerCase()
+  const isFull = (): boolean => maxResults !== undefined && maxResults > 0 && results.length >= maxResults
+  for (let index = messages.length - 1; index >= 0 && !isFull(); index--) {
+    const result = matchMessage(sessionID, messages[index], searchQuery, caseSensitive)
+    if (result) results.push(result)
+  }
   return results
 }
 

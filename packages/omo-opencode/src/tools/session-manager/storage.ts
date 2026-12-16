@@ -72,8 +72,8 @@ function mergeSessionIds(sdkSessionIds: string[], fileSessionIds: string[]): str
 let sdkClient: PluginInput["client"] | null = null
 let globalSessionClient: GlobalSessionClient | null = null
 
-export function setStorageClient(client: PluginInput["client"], globalClient?: GlobalSessionClient): void {
-  sdkClient = client
+export function setStorageClient(client: PluginInput["client"] | undefined, globalClient?: GlobalSessionClient): void {
+  sdkClient = client ?? null
   globalSessionClient = globalClient ?? null
 }
 

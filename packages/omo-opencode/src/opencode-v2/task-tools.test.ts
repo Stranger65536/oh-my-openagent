@@ -41,6 +41,10 @@ function snapshotToolNames(host: ReturnType<typeof createToolHookTestHost>): str
   return [...host.snapshot().keys()].sort()
 }
 
+function taskToolNames(host: ReturnType<typeof createToolHookTestHost>): string[] {
+  return snapshotToolNames(host).filter((name) => (TASK_TOOL_NAMES as readonly string[]).includes(name))
+}
+
 function tempDirectory(prefix: string): string {
   const directory = mkdtempSync(join(tmpdir(), prefix))
   onTestFinished(() => rmSync(directory, { recursive: true, force: true }))
@@ -464,7 +468,7 @@ describe("OpenCode 2 preview task tool server wiring", () => {
     //#when
     try {
       //#then
-      expect(snapshotToolNames(disabledHost.tools)).toEqual([])
+      expect(taskToolNames(disabledHost.tools)).toEqual([])
       expect(disabledHost.tools.registeredTransforms()).toBeGreaterThan(0)
     } finally {
       await disabledCleanup?.()
@@ -498,7 +502,7 @@ describe("OpenCode 2 preview task tool server wiring", () => {
     const cleanup = await opencodeV2Server.setup(context)
     try {
       //#then
-      expect(snapshotToolNames(tools)).toEqual([...TASK_TOOL_NAMES].sort())
+      expect(taskToolNames(tools)).toEqual([...TASK_TOOL_NAMES].sort())
       const created = JSON.parse(await run(tools, "task_create", { subject: "Server task" }))
       expect(existsSync(join(storage, `${created.task.id}.json`))).toBe(true)
     } finally {

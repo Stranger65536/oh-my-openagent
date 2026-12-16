@@ -1,6 +1,8 @@
+export type SessionMessageRole = "user" | "assistant" | "system" | "synthetic" | "skill"
+
 export interface SessionMessage {
   id: string
-  role: "user" | "assistant"
+  role: SessionMessageRole
   agent?: string
   time?: {
     created: number

@@ -22,6 +22,7 @@ describe("describeSessionError", () => {
 
   test("#given an Error, a string and null #when described #then each reads plainly", () => {
     expect(describeSessionError(new Error("boom"))).toBe("boom")
+    expect(describeSessionError(new Error(""))).toBe("Error")
     expect(describeSessionError("plain text")).toBe("plain text")
     expect(describeSessionError(null)).toBe("null")
   })
