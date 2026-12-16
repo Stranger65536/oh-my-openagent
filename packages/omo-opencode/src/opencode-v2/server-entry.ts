@@ -10,9 +10,12 @@ import { registerGoalTools } from "./goal-tools"
 import { registerJsonErrorRecovery } from "./json-error-recovery"
 import { registerKeywordHooks } from "./keyword-hooks"
 import { registerMcpDefaults } from "./mcp-defaults"
+import { registerMessageHistoryValidation } from "./message-history"
 import { registerModelFallback } from "./model-fallback"
 import { registerModelSelection } from "./model-selection"
 import { registerMonitorTools } from "./monitor-tools"
+import { registerNotepadWriteGuard } from "./notepad-write-guard"
+import { registerPlanFormatValidator } from "./plan-format-validator"
 import { registerPrometheusMdOnlyGuard } from "./prometheus-md-only"
 import { registerQuestionLabelTruncator } from "./question-label-truncator"
 import { readRosterConfig, registerAgents } from "./register-agents"
@@ -20,6 +23,9 @@ import { registerSearchCompatibility } from "./search-compatibility"
 import { registerSessionTools } from "./session-tools"
 import { OPENCODE_V2_NOTICE_MESSAGE } from "./startup-notice"
 import { registerTaskTools } from "./task-tools"
+import { registerTeamTools } from "./team-tools"
+import { registerThinkMode } from "./think-mode"
+import { registerTodoContinuation } from "./todo-continuation"
 import { registerToolOutputTruncation } from "./tool-output-truncation"
 import { registerWebFetchRedirectGuard } from "./webfetch-redirect-guard"
 import { registerWriteExistingFileGuard } from "./write-existing-file-guard"
@@ -38,9 +44,7 @@ export const opencodeV2Server = Plugin.define({
       hookConfig !== undefined &&
       !hookConfig.disabled_hooks?.includes("prometheus-md-only") &&
       !context.location.workspaceID
-    const cleanups: Plugin.Cleanup[] = [
-      await registerAgents(context, config, { prometheusMdOnlyGuardActive }),
-    ]
+    const cleanups: Plugin.Cleanup[] = [await registerAgents(context, config, { prometheusMdOnlyGuardActive })]
     const cleanup = async () => {
       const results = await Promise.allSettled(cleanups.map(async (dispose) => dispose()))
       const errors = results.flatMap((result) => (result.status === "rejected" ? [result.reason] : []))
@@ -50,6 +54,8 @@ export const opencodeV2Server = Plugin.define({
       cleanups.push(await registerModelSelection(context))
       const cleanupModelFallback = await registerModelFallback(context, hookConfig)
       if (cleanupModelFallback) cleanups.push(cleanupModelFallback)
+      const cleanupThinkMode = await registerThinkMode(context, hookConfig)
+      if (cleanupThinkMode) cleanups.push(cleanupThinkMode)
       const cleanupTruncation = await registerToolOutputTruncation(context, hookConfig)
       if (cleanupTruncation) cleanups.push(cleanupTruncation)
       const cleanupJsonErrorRecovery = await registerJsonErrorRecovery(context, hookConfig)
@@ -64,6 +70,10 @@ export const opencodeV2Server = Plugin.define({
       if (cleanupQuestionLabelTruncator) cleanups.push(cleanupQuestionLabelTruncator)
       const cleanupPrometheusGuard = await registerPrometheusMdOnlyGuard(context, hookConfig)
       if (cleanupPrometheusGuard) cleanups.push(cleanupPrometheusGuard)
+      const cleanupNotepadWriteGuard = await registerNotepadWriteGuard(context, hookConfig)
+      if (cleanupNotepadWriteGuard) cleanups.push(cleanupNotepadWriteGuard)
+      const cleanupPlanFormatValidator = await registerPlanFormatValidator(context, hookConfig)
+      if (cleanupPlanFormatValidator) cleanups.push(cleanupPlanFormatValidator)
       const cleanupCommentChecker = await registerCommentChecker(context, hookConfig)
       if (cleanupCommentChecker) cleanups.push(cleanupCommentChecker)
       const cleanupKeywordHooks = await registerKeywordHooks(context, hookConfig)
@@ -72,6 +82,8 @@ export const opencodeV2Server = Plugin.define({
       if (cleanupCompactionHooks) cleanups.push(cleanupCompactionHooks)
       const cleanupContextInjection = await registerContextInjection(context, hookConfig)
       if (cleanupContextInjection) cleanups.push(cleanupContextInjection)
+      const cleanupMessageHistory = await registerMessageHistoryValidation(context, hookConfig)
+      if (cleanupMessageHistory) cleanups.push(cleanupMessageHistory)
       const cleanupSearch = await registerSearchCompatibility(context, hookConfig)
       if (cleanupSearch) cleanups.push(cleanupSearch)
       const cleanupMonitorTools = await registerMonitorTools(context, hookConfig)
@@ -84,8 +96,12 @@ export const opencodeV2Server = Plugin.define({
       if (cleanupGoalContinuation) cleanups.push(cleanupGoalContinuation)
       const cleanupTaskTools = await registerTaskTools(context, hookConfig)
       if (cleanupTaskTools) cleanups.push(cleanupTaskTools)
+      const cleanupTeamTools = await registerTeamTools(context, hookConfig)
+      if (cleanupTeamTools) cleanups.push(cleanupTeamTools)
       const cleanupSessionTools = await registerSessionTools(context, hookConfig)
       if (cleanupSessionTools) cleanups.push(cleanupSessionTools)
+      const cleanupTodoContinuation = await registerTodoContinuation(context, hookConfig)
+      if (cleanupTodoContinuation) cleanups.push(cleanupTodoContinuation)
       log(
         config
           ? "[opencode-v2] preview loaded; most OmO tools and workflow hooks are unavailable"

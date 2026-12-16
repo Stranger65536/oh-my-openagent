@@ -1,11 +1,12 @@
 import type { Hooks, PluginInput } from "@opencode-ai/plugin"
 
 import type { TeamModeConfig } from "../../config/schema/team-mode"
-import { lookupTeamSession } from "../../features/team-mode/team-session-registry"
-import type { RuntimeState } from "../../features/team-mode/types"
-import { listActiveTeams, loadRuntimeState } from "../../features/team-mode/team-state-store"
+import {
+  isTeamParticipant,
+  resolveTeamParticipant,
+  type TeamParticipant,
+} from "../../features/team-mode/team-tool-access"
 
-const ACTIVE_RUNTIME_STATUSES = new Set<RuntimeState["status"]>(["creating", "active", "shutdown_requested"])
 const UNIVERSAL_TOOL_NAMES = new Set([
   "team_send_message",
   "team_task_create",
@@ -15,52 +16,9 @@ const UNIVERSAL_TOOL_NAMES = new Set([
   "team_status",
 ])
 
-type TeamParticipant =
-  { role: "neither" } | { role: "lead"; teamRunId: string } | { role: "member"; teamRunId: string; memberName: string }
-
 function getStringArg(args: Record<string, unknown>, key: string): string | undefined {
   const value = args[key]
   return typeof value === "string" ? value : undefined
-}
-
-function resolveParticipantFromRegistry(sessionID: string): TeamParticipant | undefined {
-  const entry = lookupTeamSession(sessionID)
-  if (!entry) return undefined
-  if (entry.role === "lead") {
-    return { role: "lead", teamRunId: entry.teamRunId }
-  }
-  return { role: "member", teamRunId: entry.teamRunId, memberName: entry.memberName }
-}
-
-async function resolveParticipant(sessionID: string, config: TeamModeConfig): Promise<TeamParticipant> {
-  const fromRegistry = resolveParticipantFromRegistry(sessionID)
-  if (fromRegistry) {
-    return fromRegistry
-  }
-
-  const activeTeams = await listActiveTeams(config)
-
-  for (const activeTeam of activeTeams) {
-    const runtimeState = await loadRuntimeState(activeTeam.teamRunId, config)
-    if (!ACTIVE_RUNTIME_STATUSES.has(runtimeState.status)) {
-      continue
-    }
-
-    if (runtimeState.leadSessionId === sessionID) {
-      return { role: "lead", teamRunId: runtimeState.teamRunId }
-    }
-
-    const matchedMember = runtimeState.members.find((member) => member.sessionId === sessionID)
-    if (matchedMember) {
-      return {
-        role: "member",
-        teamRunId: runtimeState.teamRunId,
-        memberName: matchedMember.name,
-      }
-    }
-  }
-
-  return { role: "neither" }
 }
 
 function isLeadOfTargetTeam(participant: TeamParticipant, teamRunId: string | undefined): boolean {
@@ -90,7 +48,7 @@ export function createTeamToolGating(_ctx: PluginInput, config: TeamModeConfig |
         return
       }
 
-      const participant = await resolveParticipant(input.sessionID, config)
+      const participant = await resolveTeamParticipant(input.sessionID, config)
 
       if (toolName === "delegate-task") {
         return
@@ -128,7 +86,7 @@ export function createTeamToolGating(_ctx: PluginInput, config: TeamModeConfig |
       }
 
       if (UNIVERSAL_TOOL_NAMES.has(toolName)) {
-        if ((participant.role === "lead" || participant.role === "member") && participant.teamRunId === teamRunId) {
+        if (isTeamParticipant(participant, teamRunId)) {
           return
         }
 

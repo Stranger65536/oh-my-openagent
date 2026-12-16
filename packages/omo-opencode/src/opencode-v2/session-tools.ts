@@ -1,6 +1,5 @@
-import { tool, type ToolContext as LegacyToolContext, type ToolDefinition } from "@opencode-ai/plugin/tool"
 import type { Plugin } from "@opencode/plugin"
-import type { Info, ToolContext } from "@opencode/plugin/promise/tool"
+import type { Info } from "@opencode/plugin/promise/tool"
 import type { OhMyOpenCodeConfig } from "../config"
 import { sessionDirectoriesMatch } from "../tools/session-manager/directory-filter"
 import { describeSessionError, type SkippedSession } from "../tools/session-manager/session-error"
@@ -20,10 +19,11 @@ import type {
   SessionMessage,
   SessionMetadata,
 } from "../tools/session-manager/types"
+import { readNativeTodos, type NativeTodo } from "./native-todos"
+import { toPreviewTool } from "./preview-tool"
 
 const SESSION_TOOL_NAMES = ["session_list", "session_read", "session_search", "session_info"] as const
 
-type SessionToolName = (typeof SESSION_TOOL_NAMES)[number]
 type V2SessionAPI = Pick<Plugin.Context["session"], "list" | "get" | "context">
 type V2SessionRecord = Awaited<ReturnType<V2SessionAPI["list"]>>["data"][number]
 type V2SessionMessage = Awaited<ReturnType<V2SessionAPI["context"]>>[number]
@@ -31,14 +31,16 @@ type V2AssistantMessage = Extract<V2SessionMessage, { type: "assistant" }>
 type V2AssistantTool = Extract<V2AssistantMessage["content"][number], { type: "tool" }>
 type V2AssistantToolState = V2AssistantTool["state"]
 
-// shortcut: OpenCode 2.5.1 public plugin session APIs expose only active context (after the last compaction) and no todo/transcript reads, so V2 session tools skip those V1 surfaces until public APIs land.
+// shortcut: OpenCode 2.5.1 public plugin session APIs expose only active context (after the last compaction) and no transcript API, so V2 session tools report native todos from the latest completed todowrite in that context and cannot read pre-compaction todo/transcript history until public APIs land.
 function isSessionNotFoundError(error: unknown): boolean {
   if (!error || typeof error !== "object") return false
   const record = error as Record<string, unknown>
   return ["_tag", "name", "type"].some((key) => {
     const value = record[key]
-    return typeof value === "string" &&
+    return (
+      typeof value === "string" &&
       (value === "Session.NotFoundError" || value === "SessionNotFoundError" || value === "NotFoundError")
+    )
   })
 }
 
@@ -158,7 +160,11 @@ function toV2SessionMessages(raw: V2SessionMessage[]): SessionMessage[] {
   })
 }
 
-function buildSessionInfo(sessionID: string, messages: SessionMessage[]): SessionInfo | null {
+function buildSessionInfo(
+  sessionID: string,
+  messages: SessionMessage[],
+  todos: readonly NativeTodo[],
+): SessionInfo | null {
   if (messages.length === 0) return null
   const agentsUsed = new Set<string>()
   let firstMessage: Date | undefined
@@ -176,7 +182,8 @@ function buildSessionInfo(sessionID: string, messages: SessionMessage[]): Sessio
     first_message: firstMessage,
     last_message: lastMessage,
     agents_used: Array.from(agentsUsed),
-    has_todos: false,
+    has_todos: todos.length > 0,
+    ...(todos.length > 0 ? { todos: todos.map((todo) => ({ ...todo })) } : {}),
     has_transcript: false,
     transcript_entries: 0,
   }
@@ -253,7 +260,9 @@ function createV2SessionDeps(api: V2SessionAPI) {
 
   const readSessionInfo = async (sessionID: string, signal?: AbortSignal): Promise<SessionInfo | null> => {
     const messages = await readMessages(sessionID, signal)
-    return buildSessionInfo(sessionID, messages)
+    if (messages.length === 0) return null
+    const todos = (await readNativeTodos(api, sessionID, () => {}, signal ? { signal } : undefined)) ?? []
+    return buildSessionInfo(sessionID, messages, todos)
   }
 
   return {
@@ -276,7 +285,10 @@ function createV2SessionDeps(api: V2SessionAPI) {
       if (limit === undefined) return messages
       return options.fromEnd === true ? messages.slice(-limit) : messages.slice(0, limit)
     },
-    readSessionTodos: async () => [],
+    readSessionTodos: async (sessionID: string) => {
+      const todos = await readNativeTodos(api, sessionID, () => {})
+      return todos?.map((todo) => ({ ...todo })) ?? []
+    },
     getMainSessions: async (options: { directory?: string; limit?: number }): Promise<SessionMetadata[]> => {
       const directory = options.directory === "/" ? undefined : options.directory
       const sessions = await listSessionPages(api, { parentID: null, order: "desc" })
@@ -347,42 +359,9 @@ function createV2SessionDeps(api: V2SessionAPI) {
   }
 }
 
-function createLegacyContext(directory: string, context: ToolContext): LegacyToolContext {
-  return {
-    sessionID: context.sessionID,
-    messageID: context.messageID,
-    agent: context.agent,
-    directory,
-    worktree: directory,
-    abort: context.signal,
-    metadata: () => {},
-    ask: async () => {},
-  } satisfies LegacyToolContext
-}
-
-function toPreviewTool(name: SessionToolName, definition: ToolDefinition, directory: string): Info {
-  return {
-    name,
-    description: definition.description,
-    input: tool.schema.object(definition.args),
-    options: { codemode: false },
-    execute: async (args, context) => {
-      const result = await definition.execute(args, createLegacyContext(directory, context))
-      return typeof result === "string"
-        ? { content: result }
-        : { content: result.output, ...(result.metadata ? { metadata: result.metadata } : {}) }
-    },
-  }
-}
-
 function buildSessionTools(ctx: Pick<Plugin.Context, "location" | "session">): Info[] {
-  const definitions = createSessionManagerTools(
-    { directory: ctx.location.directory },
-    createV2SessionDeps(ctx.session),
-  )
-  return SESSION_TOOL_NAMES.map((name) =>
-    toPreviewTool(name, definitions[name], ctx.location.directory),
-  )
+  const definitions = createSessionManagerTools({ directory: ctx.location.directory }, createV2SessionDeps(ctx.session))
+  return SESSION_TOOL_NAMES.map((name) => toPreviewTool(name, definitions[name], ctx.location.directory))
 }
 
 export async function registerSessionTools(

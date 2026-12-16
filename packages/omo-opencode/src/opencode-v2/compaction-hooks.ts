@@ -2,6 +2,7 @@ import type { Plugin } from "@opencode/plugin"
 import type { OhMyOpenCodeConfig } from "../config"
 import { STOP_CONTINUATION_PATTERN } from "../hooks/keyword-detector/constants"
 import { isCompactionAgent } from "../shared/compaction-marker"
+import { errorType } from "../shared/error-type"
 import { log } from "../shared/logger"
 import { createSystemDirective, SystemDirectiveTypes } from "../shared/system-directive"
 import { appendNativeTodoContext } from "./compaction-todos"
@@ -33,10 +34,6 @@ function remember<Key, Value>(map: Map<Key, Value>, key: Key, value: Value) {
   if (map.size <= maxTrackedSessions) return
   const oldest = map.keys().next().value
   if (oldest !== undefined) map.delete(oldest)
-}
-
-function errorType(error: unknown): string {
-  return error instanceof Error ? error.name : typeof error
 }
 
 export async function registerCompactionHooks(

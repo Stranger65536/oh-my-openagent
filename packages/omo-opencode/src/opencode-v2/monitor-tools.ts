@@ -1,6 +1,5 @@
 import type { Plugin } from "@opencode/plugin"
-import type { Info, Result, ToolContext, ToolEditor } from "@opencode/plugin/promise/tool"
-import type { ToolContext as LegacyToolContext, ToolResult as LegacyToolResult } from "@opencode-ai/plugin/tool"
+import type { Info, ToolContext, ToolEditor } from "@opencode/plugin/promise/tool"
 import { z } from "zod"
 import type { OhMyOpenCodeConfig } from "../config"
 import { createMonitorManager, type MonitorManager } from "../features/monitor"
@@ -12,6 +11,7 @@ import { createMonitorOutput } from "../tools/monitor/monitor-output"
 import { createMonitorStart, executeMonitorStart } from "../tools/monitor/monitor-start"
 import { createMonitorStop } from "../tools/monitor/monitor-stop"
 import { createMonitorOutputInjector } from "./monitor-output-injector"
+import { createLegacyToolContext, toPreviewResult } from "./preview-tool"
 
 const MONITOR_TOOL_NAMES = ["monitor_start", "monitor_stop", "monitor_list", "monitor_output"] as const
 
@@ -53,31 +53,10 @@ const monitorOutputInput = z.object({
   limit: z.number().optional().describe("Maximum number of retained lines to return"),
 })
 
-function toV2Result(result: LegacyToolResult): Result {
-  if (typeof result === "string") return { content: result }
-  return {
-    content: result.output,
-    ...(result.metadata === undefined ? {} : { metadata: result.metadata }),
-  }
-}
-
-function createLegacyContext(
-  directory: string,
-  context: ToolContext,
-  ask?: (input: BashPermissionAskInput) => Promise<void>,
-): LegacyToolContext {
-  return {
-    sessionID: context.sessionID,
-    messageID: context.messageID,
-    agent: context.agent,
-    directory,
-    worktree: directory,
-    abort: context.signal,
-    metadata: () => {},
-    ask: ask ?? (async () => {
-      throw new Error("bash permission unavailable")
-    }),
-  }
+function monitorLegacyContext(directory: string, context: ToolContext) {
+  return createLegacyToolContext(directory, context, async () => {
+    throw new Error("bash permission unavailable")
+  })
 }
 
 function createPermissionAsk(
@@ -258,7 +237,7 @@ export async function registerMonitorTools(
       options: { codemode: false },
       async execute(input, context) {
         const args = monitorStopInput.parse(input)
-        const result = toV2Result(await legacyStop.execute(args, createLegacyContext(ctx.location.directory, context)))
+        const result = toPreviewResult(await legacyStop.execute(args, monitorLegacyContext(ctx.location.directory, context)))
         const existing = manager.get(args.monitor_id)
         const entry = activeInjectors.get(args.monitor_id)
         if (!existing || existing.parentSessionId === context.sessionID) {
@@ -274,7 +253,7 @@ export async function registerMonitorTools(
       options: { codemode: false },
       async execute(input, context) {
         const args = monitorListInput.parse(input)
-        return toV2Result(await legacyList.execute(args, createLegacyContext(ctx.location.directory, context)))
+        return toPreviewResult(await legacyList.execute(args, monitorLegacyContext(ctx.location.directory, context)))
       },
     },
     monitor_output: {
@@ -284,7 +263,7 @@ export async function registerMonitorTools(
       options: { codemode: false },
       async execute(input, context) {
         const args = monitorOutputInput.parse(input)
-        return toV2Result(await legacyOutput.execute(args, createLegacyContext(ctx.location.directory, context)))
+        return toPreviewResult(await legacyOutput.execute(args, monitorLegacyContext(ctx.location.directory, context)))
       },
     },
   }

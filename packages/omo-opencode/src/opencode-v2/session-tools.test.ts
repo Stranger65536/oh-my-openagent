@@ -54,6 +54,24 @@ function assistantMessage(id: string, created: number, agent: string, content: u
   })
 }
 
+function todoMessage(
+  id: string,
+  created: number,
+  todos: unknown[],
+  options: { status?: string; agent?: string } = {},
+): V2SessionMessage {
+  return assistantMessage(id, created, options.agent ?? "build", [{
+    type: "tool",
+    id: `${id}:todo`,
+    name: "todowrite",
+    state: {
+      status: options.status ?? "completed",
+      input: { todos },
+      content: [{ type: "text", text: "Todos updated" }],
+    },
+  }])
+}
+
 function notFound(sessionID: string): Error {
   const error = new Error("")
   error.name = "Session.NotFoundError"
@@ -567,6 +585,115 @@ describe("OpenCode 2 preview session manager tools", () => {
 
     expect(await host.run("session_info", { session_id: "ses_empty_info" })).toBe("Session not found: ses_empty_info")
     expect(await host.run("session_info", { session_id: "ses_missing" })).toBe("Session not found: ses_missing")
+  })
+
+  test("#given native todowrite history #when session_read includes todos #then latest completed normalized todos respect controls and revert boundaries", async () => {
+    const t = day("2025-12-20", 10)
+    const host = await mounted([{
+      info: sessionRecord("ses_todos", t),
+      messages: [
+        userMessage("msg_u", t, "work"),
+        todoMessage("msg_old", t + 1, [{ content: "Old todo", status: "pending" }]),
+        todoMessage("msg_new", t + 2, [
+          { content: "  A \t\u0000  B  ", status: "in_progress", priority: "high" },
+          { content: "x".repeat(410), status: "pending", priority: "HIGH!!" },
+        ]),
+        todoMessage("msg_stream", t + 3, [{ content: "Streaming todo", status: "pending" }], { status: "streaming" }),
+      ],
+    }])
+
+    const output = await host.run("session_read", { session_id: "ses_todos", include_todos: true })
+    expect(output).toContain("work")
+    expect(output).toContain("=== Todos ===")
+    const todosSection = output.slice(output.indexOf("=== Todos ==="))
+    expect(todosSection).toContain("[-] [in_progress] A \\u0009\\u0000 B")
+    expect(todosSection).toContain(`[ ] [pending] ${"x".repeat(400)}...`)
+    expect(todosSection).not.toContain("x".repeat(401))
+    expect(todosSection).not.toContain("Old todo")
+    expect(todosSection).not.toContain("Streaming todo")
+    expect(todosSection).not.toContain("\u0000")
+
+    const withoutTodos = await host.run("session_read", { session_id: "ses_todos" })
+    expect(withoutTodos).not.toContain("=== Todos ===")
+
+    const emptyHost = await mounted([{
+      info: sessionRecord("ses_todos_empty", t),
+      messages: [userMessage("msg_e", t, "empty todos"), todoMessage("msg_empty", t + 1, [])],
+    }])
+    const emptyOutput = await emptyHost.run("session_read", { session_id: "ses_todos_empty", include_todos: true })
+    expect(emptyOutput).toContain("empty todos")
+    expect(emptyOutput).not.toContain("=== Todos ===")
+
+    const malformedHost = await mounted([{
+      info: sessionRecord("ses_todos_bad", t),
+      messages: [
+        userMessage("msg_b", t, "malformed todos"),
+        todoMessage("msg_bad", t + 1, [{ content: "  ", status: "pending" }]),
+      ],
+    }])
+    const malformedOutput = await malformedHost.run("session_read", { session_id: "ses_todos_bad", include_todos: true })
+    expect(malformedOutput).toContain("malformed todos")
+    expect(malformedOutput).not.toContain("=== Todos ===")
+
+    const revertHost = await mounted([{
+      info: unsafeTestValue<V2SessionRecord>({
+        ...sessionRecord("ses_todos_revert", t),
+        revert: { messageID: "msg_revert" },
+      }),
+      messages: [
+        userMessage("msg_u", t, "work"),
+        todoMessage("msg_old", t + 1, [{ content: "Before revert todo", status: "pending" }]),
+        userMessage("msg_revert", t + 2, "reverted"),
+        todoMessage("msg_new", t + 3, [{ content: "After revert todo", status: "completed" }]),
+      ],
+    }])
+    const revertOutput = await revertHost.run("session_read", { session_id: "ses_todos_revert", include_todos: true })
+    expect(revertOutput).toContain("=== Todos ===")
+    const revertSection = revertOutput.slice(revertOutput.indexOf("=== Todos ==="))
+    expect(revertSection).toContain("[ ] [pending] Before revert todo")
+    expect(revertSection).not.toContain("After revert todo")
+  })
+
+  test("#given native todowrite history #when session_info runs #then Has Todos reports latest normalized items and tolerates failures", async () => {
+    const t = day("2025-12-20", 10)
+    const host = await mounted([
+      {
+        info: sessionRecord("ses_info_todos", t),
+        messages: [
+          userMessage("msg_1", t, "hello"),
+          todoMessage("msg_todos", t + 1, [
+            { content: "Pending item", status: "pending", priority: "high" },
+            { content: "Done item", status: "completed" },
+          ]),
+        ],
+      },
+      {
+        info: sessionRecord("ses_info_empty", t),
+        messages: [userMessage("msg_2", t, "hello"), todoMessage("msg_empty", t + 1, [])],
+      },
+      {
+        info: sessionRecord("ses_info_bad", t),
+        messages: [userMessage("msg_3", t, "hello"), todoMessage("msg_bad", t + 1, [{ content: "", status: "pending" }])],
+      },
+      {
+        info: unsafeTestValue<V2SessionRecord>({
+          ...sessionRecord("ses_info_revert", t),
+          revert: { messageID: "msg_revert" },
+        }),
+        messages: [
+          userMessage("msg_4", t, "hello"),
+          todoMessage("msg_old", t + 1, [{ content: "Before revert", status: "pending" }]),
+          userMessage("msg_revert", t + 2, "reverted"),
+          todoMessage("msg_new", t + 3, [{ content: "After revert", status: "completed" }]),
+        ],
+      },
+    ])
+
+    expect(await host.run("session_info", { session_id: "ses_info_todos" })).toContain("Has Todos: Yes (2 items)")
+    expect(await host.run("session_info", { session_id: "ses_info_empty" })).toContain("Has Todos: No")
+    expect(await host.run("session_info", { session_id: "ses_info_bad" })).toContain("Has Todos: No")
+    expect(await host.run("session_info", { session_id: "ses_info_revert" })).toContain("Has Todos: Yes (1 items)")
+    expect(await host.run("session_info", { session_id: "ses_info_todos" })).toContain("Has Transcript: No")
   })
 
   test("passes the caller abort signal to session context reads and reports cancellation", async () => {

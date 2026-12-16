@@ -12,6 +12,7 @@ import {
   type WebFetchFormat,
 } from "../hooks/webfetch-redirect-guard/redirect-resolution"
 import { log } from "../shared/logger"
+import { toolResultText } from "./tool-result-text"
 
 type BeforeEvent = ToolHooks["execute.before"]
 type AfterEvent = ToolHooks["execute.after"]
@@ -62,17 +63,6 @@ function isToolErrorOutput(text: string): boolean {
 function buildRedirectLimitMessage(url?: string): string {
   const suffix = url ? ` for ${url}` : ""
   return `Error: WebFetch failed: exceeded maximum redirects (${MAX_WEBFETCH_REDIRECTS})${suffix}`
-}
-
-function resultText(result: Result): string | undefined {
-  const { content } = result
-  if (typeof content === "string") return content
-  if (Array.isArray(content)) {
-    return content.map((part) => (part.type === "text" ? part.text : "")).join("")
-  }
-  if (typeof result.output === "string") return result.output
-  if (isPlainRecord(result.output) && typeof result.output.output === "string") return result.output.output
-  return undefined
 }
 
 function rewriteResult(result: Result, message: string): Result {
@@ -161,7 +151,7 @@ export async function registerWebFetchRedirectGuard(
     }
 
     if (event.status === "completed") {
-      const text = resultText(event.result)
+      const text = toolResultText(event.result)
       if (text === undefined || !isToolErrorOutput(text) || !isRedirectLoopError(text)) return
       event.result = rewriteResult(event.result, buildRedirectLimitMessage())
       return

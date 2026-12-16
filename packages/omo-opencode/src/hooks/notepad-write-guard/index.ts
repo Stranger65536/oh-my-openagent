@@ -1,27 +1,5 @@
 import type { Hooks } from "@opencode-ai/plugin"
-import { normalize, sep } from "path"
-
-const NOTEPAD_ROOTS = [normalize(".sisyphus/notepads"), normalize(".omo/notepads")] as const
-
-function hasNotepadRoot(normalizedPath: string, notepadRoot: string): boolean {
-  return (
-    normalizedPath === notepadRoot ||
-    normalizedPath.startsWith(`${notepadRoot}${sep}`) ||
-    normalizedPath.includes(`${sep}${notepadRoot}${sep}`)
-  )
-}
-
-function isNotepadPath(filePath: string): boolean {
-  const normalizedPath = normalize(filePath)
-  return NOTEPAD_ROOTS.some((notepadRoot) => hasNotepadRoot(normalizedPath, notepadRoot))
-}
-
-function resolveFilePath(args: unknown): string | undefined {
-  if (!args || typeof args !== "object" || Array.isArray(args)) return undefined
-  const a = args as Record<string, unknown>
-  const raw = a["filePath"] ?? a["path"] ?? a["file_path"]
-  return typeof raw === "string" ? raw : undefined
-}
+import { isNotepadPath, resolveNotepadWritePath } from "./notepad-path"
 
 export function createNotepadWriteGuardHook(): Hooks {
   return {
@@ -29,7 +7,7 @@ export function createNotepadWriteGuardHook(): Hooks {
       if (input.tool?.toLowerCase() !== "write") return
 
       const outputRecord = _output as { args?: unknown } | undefined
-      const filePath = resolveFilePath(outputRecord?.args)
+      const filePath = resolveNotepadWritePath(outputRecord?.args)
       if (!filePath) return
 
       if (isNotepadPath(filePath)) {

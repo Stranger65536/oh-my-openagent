@@ -76,7 +76,7 @@ async function resolveSenderName(
 
 export function createTeamTaskCreateTool(
   config: TeamModeConfig,
-  client: OpencodeClient,
+  client: OpencodeClient | undefined,
   deps: TeamTaskToolDeps = defaultDeps,
 ): ToolDefinition {
   void client
@@ -109,7 +109,7 @@ export function createTeamTaskCreateTool(
 
 export function createTeamTaskListTool(
   config: TeamModeConfig,
-  client: OpencodeClient,
+  client: OpencodeClient | undefined,
   deps: TeamTaskToolDeps = defaultDeps,
 ): ToolDefinition {
   void client
@@ -130,7 +130,7 @@ export function createTeamTaskListTool(
 
 export function createTeamTaskUpdateTool(
   config: TeamModeConfig,
-  client: OpencodeClient,
+  client: OpencodeClient | undefined,
   deps: TeamTaskToolDeps = defaultDeps,
 ): ToolDefinition {
   void client
@@ -158,7 +158,7 @@ export function createTeamTaskUpdateTool(
 
 export function createTeamTaskGetTool(
   config: TeamModeConfig,
-  client: OpencodeClient,
+  client: OpencodeClient | undefined,
   deps: TeamTaskToolDeps = defaultDeps,
 ): ToolDefinition {
   void client

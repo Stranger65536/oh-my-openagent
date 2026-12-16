@@ -1,36 +1,9 @@
-import { tool, type ToolContext as LegacyToolContext, type ToolDefinition } from "@opencode-ai/plugin/tool"
 import type { Plugin } from "@opencode/plugin"
 import type { Info } from "@opencode/plugin/promise/tool"
 import type { OhMyOpenCodeConfig } from "../config"
 import { isTaskSystemEnabled } from "../shared/task-system-enabled"
 import { createTaskCreateTool, createTaskGetTool, createTaskList, createTaskUpdateTool } from "../tools/task"
-
-const TASK_TOOL_NAMES = ["task_create", "task_get", "task_list", "task_update"] as const
-type TaskToolName = (typeof TASK_TOOL_NAMES)[number]
-
-function toPreviewTool(name: TaskToolName, definition: ToolDefinition, directory: string): Info {
-  return {
-    name,
-    description: definition.description,
-    input: tool.schema.object(definition.args),
-    options: { codemode: false },
-    execute: async (args, context) => {
-      const result = await definition.execute(args, {
-        sessionID: context.sessionID,
-        messageID: context.messageID,
-        agent: context.agent,
-        directory,
-        worktree: directory,
-        abort: context.signal,
-        metadata: () => {},
-        ask: async () => {},
-      } satisfies LegacyToolContext)
-      return typeof result === "string"
-        ? { content: result }
-        : { content: result.output, ...(result.metadata ? { metadata: result.metadata } : {}) }
-    },
-  }
-}
+import { toPreviewTool } from "./preview-tool"
 
 // shortcut: stock OpenCode 2.5.1 exposes no plugin session todo API, so V2 task tools skip V1 todo sync; wire it if a public session todo API lands.
 function buildTaskTools(config: OhMyOpenCodeConfig, directory: string): Info[] {

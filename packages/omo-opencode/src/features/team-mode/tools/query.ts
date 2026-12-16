@@ -7,11 +7,12 @@ import { aggregateStatus } from "../team-runtime/status"
 import { discoverTeamSpecs } from "@oh-my-opencode/team-core/team-registry/paths"
 import { listActiveTeams } from "@oh-my-opencode/team-core/team-state-store/store"
 
-type QueryToolDeps = {
+export type QueryToolDeps = {
   aggregateStatus: typeof aggregateStatus
   discoverTeamSpecs: typeof discoverTeamSpecs
   loadTeamSpec: typeof loadTeamSpec
   listActiveTeams: typeof listActiveTeams
+  resolveProjectRoot?: () => string
 }
 
 const defaultDeps: QueryToolDeps = {
@@ -19,6 +20,7 @@ const defaultDeps: QueryToolDeps = {
   discoverTeamSpecs,
   loadTeamSpec,
   listActiveTeams,
+  resolveProjectRoot: () => process.cwd(),
 }
 
 type TeamListScope = "user" | "project" | "all"
@@ -33,11 +35,12 @@ type TeamListEntry = {
 
 export function createTeamStatusTool(
   config: TeamModeConfig,
-  client: OpencodeClient,
+  client: OpencodeClient | undefined,
   backgroundManager?: Parameters<typeof aggregateStatus>[2],
-  deps: QueryToolDeps = defaultDeps,
+  deps: Partial<QueryToolDeps> = {},
 ): ToolDefinition {
   void client
+  const resolvedDeps = { ...defaultDeps, ...deps }
 
   return tool({
     description: "Return full status for a team run.",
@@ -45,16 +48,17 @@ export function createTeamStatusTool(
       teamRunId: tool.schema.string().describe("Team run ID"),
     },
     execute: async (args: { teamRunId: string }) =>
-      JSON.stringify(await deps.aggregateStatus(args.teamRunId, config, backgroundManager)),
+      JSON.stringify(await resolvedDeps.aggregateStatus(args.teamRunId, config, backgroundManager)),
   })
 }
 
 export function createTeamListTool(
   config: TeamModeConfig,
-  client: OpencodeClient,
-  deps: QueryToolDeps = defaultDeps,
+  client: OpencodeClient | undefined,
+  deps: Partial<QueryToolDeps> = {},
 ): ToolDefinition {
   void client
+  const resolvedDeps = { ...defaultDeps, ...deps }
 
   return tool({
     description: "List declared and active teams.",
@@ -66,9 +70,9 @@ export function createTeamListTool(
     },
     execute: async (args: { scope?: TeamListScope }) => {
       const scope = args.scope ?? "all"
-      const projectRoot = process.cwd()
-      const declaredTeamSpecs = await deps.discoverTeamSpecs(config, projectRoot)
-      const activeTeams = await deps.listActiveTeams(config)
+      const projectRoot = resolvedDeps.resolveProjectRoot?.() ?? process.cwd()
+      const declaredTeamSpecs = await resolvedDeps.discoverTeamSpecs(config, projectRoot)
+      const activeTeams = await resolvedDeps.listActiveTeams(config)
 
       const filteredDeclaredTeamSpecs =
         scope === "all" ? declaredTeamSpecs : declaredTeamSpecs.filter((teamSpec) => teamSpec.scope === scope)
@@ -76,7 +80,7 @@ export function createTeamListTool(
       const declaredTeamSpecsByName = new Map(
         await Promise.all(
           filteredDeclaredTeamSpecs.map(async (teamSpec) => {
-            const loadedTeamSpec = await deps.loadTeamSpec(teamSpec.name, config, projectRoot)
+            const loadedTeamSpec = await resolvedDeps.loadTeamSpec(teamSpec.name, config, projectRoot)
             return [teamSpec.name, loadedTeamSpec.members.length] as const
           }),
         ),
