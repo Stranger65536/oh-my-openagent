@@ -3,19 +3,24 @@ import type { CommandInfoLike } from "../../types"
 import type { LoadedSkill } from "../../features/opencode-skill-loader"
 import { resolveSkillAlias } from "../../features/opencode-skill-loader/skill-name-aliases"
 
-export function matchSkillByName(skills: LoadedSkill[], requestedName: string): LoadedSkill | undefined {
+type SkillName = { readonly name: string }
+
+export function classifySkillMatch<T extends SkillName>(
+  skills: readonly T[],
+  requestedName: string,
+): { kind: "selected"; skill: T } | { kind: "ambiguous" | "miss" } {
   const normalizedName = requestedName.toLowerCase()
 
   const exactMatch = skills.find((skill) => skill.name.toLowerCase() === normalizedName)
   if (exactMatch) {
-    return exactMatch
+    return { kind: "selected", skill: exactMatch }
   }
 
   const canonicalName = resolveSkillAlias(normalizedName)
   const aliasMatch =
     canonicalName === normalizedName ? undefined : skills.find((skill) => skill.name.toLowerCase() === canonicalName)
   if (aliasMatch) {
-    return aliasMatch
+    return { kind: "selected", skill: aliasMatch }
   }
 
   const shortNameMatches = skills.filter((skill) => {
@@ -25,10 +30,15 @@ export function matchSkillByName(skills: LoadedSkill[], requestedName: string): 
   })
 
   if (shortNameMatches.length === 1) {
-    return shortNameMatches[0]
+    return { kind: "selected", skill: shortNameMatches[0] }
   }
 
-  return undefined
+  return { kind: shortNameMatches.length > 0 ? "ambiguous" : "miss" }
+}
+
+export function matchSkillByName(skills: LoadedSkill[], requestedName: string): LoadedSkill | undefined {
+  const match = classifySkillMatch(skills, requestedName)
+  return match.kind === "selected" ? match.skill : undefined
 }
 
 export function matchCommandByName<TCommand extends CommandInfoLike>(

@@ -32,8 +32,11 @@ function recordingHost({
   }
   const side = { ...parent, id: "ses_side", metadata: { omoV2SideParentID: parent.id } }
   const child = { ...parent, id: "ses_child", parentID, title: "Review changes" }
-  const sessions = new Map([parent, side, child].map((record) => [record.id, record]))
-  type ChildRow = typeof child & { outcome?: "succeeded" | "failed" | "interrupted" }
+  type SessionRow = typeof parent & Partial<Pick<
+    Awaited<ReturnType<Context["client"]["session"]["get"]>>,
+    "parentID" | "title" | "metadata" | "time" | "outcome" | "fork"
+  >>
+  const sessions = new Map<string, SessionRow>([parent, side, child].map((record) => [record.id, record]))
   let route: Route = { type: "home" }
   let mode = "base"
   let panel: ReturnType<Context["ui"]["panel"]["current"]>
@@ -45,9 +48,9 @@ function recordingHost({
       if (!record) throw new Error("Missing session")
       return record
     },
-    list: async (_input: { parentID?: string | null; cursor?: string }): Promise<{
-      data: ChildRow[]; cursor: { next?: string }
-    }> => ({ data: [child], cursor: {} }),
+    list: async ({ parentID }: Parameters<Context["client"]["session"]["list"]>[0]): Promise<{
+      data: SessionRow[]; cursor: { next?: string | null }
+    }> => ({ data: [parentID === null ? side : child], cursor: {} }),
     active: async (): Promise<Record<string, { type: "running" }>> => ({}),
     create: async (input: (typeof createInputs)[number]) => {
       createInputs.push(input)
@@ -234,8 +237,9 @@ describe("OpenCode 2 TUI notice", () => {
 
       // then
       expect([...host.slots].map((claim) => claim.append)).not.toContain("sidebar.content")
-      expect([...host.slots].map((claim) => claim.append)).toContain("session.panel")
-      expect(host.commands.has("omo.side")).toBe(true)
+    expect([...host.slots].map((claim) => claim.append)).toContain("session.panel")
+    expect(host.commands.has("omo.side")).toBe(true)
+    expect(slashCommand(host, "omo-sides").palette).toBe(true)
       await cleanup()
     } finally {
       rmSync(directory, { recursive: true, force: true })
@@ -280,7 +284,7 @@ describe("OpenCode 2 TUI notice", () => {
 
     // then
     expect([...host.commands.values()].map((command) => command.slash?.name)).toEqual([
-      "omo-panel", "omo-children", "omo-side", "omo-side-back",
+      "omo-panel", "omo-children", "omo-sides", "omo-side", "omo-side-back",
     ])
     await cleanup()
   })
@@ -667,6 +671,324 @@ describe("OpenCode 2 native child picker", () => {
       await second
       expect(host.choices.map(({ options }) => options.map(({ value }) => value))).toEqual([[otherChild.id]])
       expect(host.router.current()).toEqual({ type: "session", sessionID: otherChild.id })
+    } finally {
+      releaseFirst.resolve()
+      releaseSecond.resolve()
+      await cleanup()
+    }
+  })
+})
+
+describe("OpenCode 2 retained side chooser", () => {
+  it("offers unique retained sides in creation order and opens the selected side without a write", async () => {
+    // given
+    const host = recordingHost()
+    host.router.navigate({ type: "session", sessionID: host.parent.id })
+    const oldest = { ...host.side, id: "ses_oldest", title: " \n ", time: { created: 0, updated: 5 } }
+    const earlierID = { ...host.side, id: "ses_earlier_id", title: "  Follow-up \n note ", outcome: "succeeded" as const }
+    host.sessions.set(earlierID.id, earlierID)
+    host.session.active = async () => ({ [host.side.id]: { type: "running" } })
+    host.session.list = async ({ parentID, directory, archived, cursor }) => {
+      expect({ parentID, directory, archived }).toEqual({ parentID: null, directory: "/project", archived: false })
+      return cursor === "next" ? { data: [oldest, earlierID, host.side], cursor: { next: null } } : {
+        data: [
+          host.side,
+          host.child,
+          host.parent,
+          { ...host.side, id: "ses_linked", parentID: host.parent.id },
+          { ...host.side, id: "ses_wrong_parent", metadata: { omoV2SideParentID: "ses_other" } },
+          { ...host.side, id: "ses_invalid_marker", metadata: { omoV2SideParentID: { id: host.parent.id } } },
+          { ...host.side, id: "wrong_id" },
+          { ...host.side, id: "ses_wrong_directory", location: { directory: "/other" } },
+          { ...host.side, id: "ses_wrong_project", projectID: "other" },
+          { ...host.side, id: "ses_archived", time: { ...host.side.time, archived: 3 } },
+          { ...host.side, id: "ses_fork", fork: {
+            sessionID: host.side.id, boundary: { type: "through", messageID: "msg_fork" },
+          } },
+        ],
+        cursor: { next: "next" },
+      }
+    }
+    const select = host.dialog.select
+    host.dialog.select = async (options) => { await select(options); return earlierID.id }
+    const cleanup = await setupHost(host)
+
+    // when
+    await slashCommand(host, "omo-sides").run()
+
+    // then
+    expect(host.choices[0]?.options).toEqual([
+      { value: "ses_oldest", title: "OmO side session", description: "Idle · ses_oldest" },
+      { value: "ses_earlier_id", title: "Follow-up note", description: "Succeeded · ses_earlier_id" },
+      { value: "ses_side", title: "OmO side session", description: "Running · ses_side" },
+    ])
+    expect(host.router.current()).toEqual({ type: "session", sessionID: earlierID.id })
+    expect(host.createInputs).toEqual([])
+    expect(host.prompts).toEqual([])
+    await cleanup()
+  })
+
+  it.each(["unlisted", "missing", "marker", "linked", "archived", "directory", "project", "moved pair", "wrong id", "parent became side"])(
+    "refuses a selection on readback when %s",
+    async (change) => {
+      // given
+      const host = recordingHost()
+      host.router.navigate({ type: "session", sessionID: host.parent.id })
+      const select = host.dialog.select
+      host.dialog.select = async (options) => {
+        const selected = await select(options)
+        const side = host.side
+        switch (change) {
+          case "unlisted": return host.child.id
+          case "missing": host.sessions.delete(side.id); break
+          case "marker": host.sessions.set(side.id, { ...side, metadata: { omoV2SideParentID: "ses_other" } }); break
+          case "linked": host.sessions.set(side.id, { ...side, parentID: host.parent.id }); break
+          case "archived": host.sessions.set(side.id, { ...side, time: { ...side.time, archived: 3 } }); break
+          case "directory": host.sessions.set(side.id, { ...side, location: { directory: "/elsewhere" } }); break
+          case "project": host.sessions.set(side.id, { ...side, projectID: "other" }); break
+          case "moved pair": {
+            const location = { directory: "/elsewhere" }
+            host.sessions.set(host.parent.id, { ...host.parent, location })
+            host.sessions.set(side.id, { ...side, location })
+            break
+          }
+          case "wrong id": host.sessions.set(side.id, { ...side, id: "ses_wrong" }); break
+          case "parent became side": host.sessions.set(host.parent.id, {
+            ...host.parent, metadata: { omoV2SideParentID: "ses_other" },
+          }); break
+        }
+        return selected
+      }
+      const cleanup = await setupHost(host)
+
+      // when
+      await slashCommand(host, "omo-sides").run()
+
+      // then
+      expect(host.choices).toHaveLength(1)
+      expect(host.router.current()).toEqual({ type: "session", sessionID: host.parent.id })
+      expect(host.shown.slice(1).map((toast) => toast.variant)).toEqual(["warning"])
+      await cleanup()
+    },
+  )
+
+  it.each(["an empty list", "a repeated cursor", "a side as the current session"])(
+    "keeps the current route for a chooser with %s",
+    async (scenario) => {
+      // given
+      const host = recordingHost()
+      const fromSide = scenario === "a side as the current session"
+      const sessionID = fromSide ? host.side.id : host.parent.id
+      host.router.navigate({ type: "session", sessionID })
+      let pages = 0
+      host.session.list = async () => {
+        if (++pages > 2) throw new Error("Followed a repeated cursor")
+        if (scenario === "an empty list") return { data: [], cursor: {} }
+        return { data: [host.side], cursor: { next: scenario === "a repeated cursor" ? "repeated" : null } }
+      }
+      host.dialog.select = async (options) => { host.choices.push(options); return undefined }
+      const cleanup = await setupHost(host)
+
+      // when
+      await slashCommand(host, "omo-sides").run()
+
+      // then
+      expect(pages).toBe(fromSide ? 0 : scenario === "a repeated cursor" ? 2 : 1)
+      expect(host.choices).toEqual([])
+      expect(host.router.current()).toEqual({ type: "session", sessionID })
+      await cleanup()
+    },
+  )
+
+  it.each(["rejects", "stalls"])("opens the chooser and allows a retry when the status lookup %s", async (scenario) => {
+    // given
+    const host = recordingHost()
+    host.router.navigate({ type: "session", sessionID: host.parent.id })
+    const active = host.session.active
+    const held = Promise.withResolvers<Awaited<ReturnType<typeof active>>>()
+    host.session.active = async () => {
+      if (scenario === "stalls") return held.promise
+      throw new Error("Status unavailable")
+    }
+    const select = host.dialog.select
+    host.dialog.select = async (options) => { host.choices.push(options); return undefined }
+    const cleanup = await setupHost(host)
+    const choose = slashCommand(host, "omo-sides")
+    const deadline = AbortSignal.timeout(3000)
+    const watchdog = new Promise<never>((_, reject) => {
+      deadline.addEventListener("abort", () => reject(new Error("Chooser did not open while status was pending")), { once: true })
+    })
+
+    // when
+    const first = choose.run()
+    try {
+      await Promise.race([first, watchdog])
+      expect(host.choices[0]?.options[0]?.description).toBe("Status unavailable · ses_side")
+      host.session.active = active
+      host.dialog.select = select
+      await choose.run()
+
+      // then
+      expect(host.router.current()).toEqual({ type: "session", sessionID: host.side.id })
+    } finally {
+      held.resolve({})
+      await first
+      await cleanup()
+    }
+  })
+
+  it.each(["omo-sides", "omo-children"])("ignores the older %s load while the newer choice is validated", async (olderCommand) => {
+    // given
+    const host = recordingHost()
+    host.router.navigate({ type: "session", sessionID: host.parent.id })
+    const olderSide = olderCommand === "omo-sides"
+    const newerCommand = olderSide ? "omo-children" : "omo-sides"
+    const olderID = olderSide ? host.side.id : host.child.id
+    const newerID = olderSide ? host.child.id : host.side.id
+    const listing = Promise.withResolvers<void>()
+    const releaseList = Promise.withResolvers<void>()
+    const reading = Promise.withResolvers<void>()
+    const releaseRead = Promise.withResolvers<void>()
+    const obsoleteDialog = Promise.withResolvers<void>()
+    const dismissObsoleteDialog = Promise.withResolvers<undefined>()
+    const list = host.session.list
+    host.session.list = async (input) => {
+      if ((input.parentID === null) === olderSide) {
+        listing.resolve()
+        await releaseList.promise
+      }
+      return list(input)
+    }
+    const get = host.session.get
+    host.session.get = async (input) => {
+      if (input.sessionID === newerID) {
+        reading.resolve()
+        await releaseRead.promise
+      }
+      return get(input)
+    }
+    const select = host.dialog.select
+    host.dialog.select = async (options) => {
+      const selected = await select(options)
+      if (selected !== olderID) return selected
+      host.setMode("modal")
+      obsoleteDialog.resolve()
+      return dismissObsoleteDialog.promise
+    }
+    const cleanup = await setupHost(host)
+
+    // when
+    const older = slashCommand(host, olderCommand).run()
+    try {
+      await Promise.race([listing.promise, Promise.resolve(older).then(() => { throw new Error("No older listing") })])
+      const newer = slashCommand(host, newerCommand).run()
+      await Promise.race([reading.promise, Promise.resolve(newer).then(() => { throw new Error("No newer readback") })])
+      releaseList.resolve()
+      await Promise.race([older, obsoleteDialog.promise])
+      releaseRead.resolve()
+      await newer
+
+      // then
+      expect(host.router.current()).toEqual({ type: "session", sessionID: newerID })
+      expect(host.choices.map(({ options }) => options[0]?.value)).toEqual([newerID])
+    } finally {
+      releaseList.resolve()
+      releaseRead.resolve()
+      dismissObsoleteDialog.resolve(undefined)
+      await older
+      await cleanup()
+    }
+  })
+
+  it.each(["route while listing", "route on readback", "reload", "native modal while listing", "native modal on readback"])(
+    "drops pending chooser work after %s",
+    async (phase) => {
+      // given
+      const host = recordingHost()
+      host.router.navigate({ type: "session", sessionID: host.parent.id })
+      const cleanup = await setupHost(host)
+      const entered = Promise.withResolvers<void>()
+      const release = Promise.withResolvers<void>()
+      const hold = async () => { entered.resolve(); await release.promise }
+      if (phase.endsWith("while listing")) {
+        const list = host.session.list
+        host.session.list = async (input) => { await hold(); return list(input) }
+      } else if (phase.endsWith("on readback")) {
+        const get = host.session.get
+        host.session.get = async (input) => {
+          if (input.sessionID === host.side.id) await hold()
+          return get(input)
+        }
+      } else {
+        const select = host.dialog.select
+        host.dialog.select = async (options) => { await hold(); return select(options) }
+      }
+
+      // when
+      const pending = slashCommand(host, "omo-sides").run()
+      await Promise.race([entered.promise, Promise.resolve(pending).then(() => { throw new Error(`No chooser ${phase}`) })])
+      if (phase === "reload") {
+        await cleanup()
+      } else if (phase.startsWith("native modal")) {
+        host.setMode("modal")
+      } else {
+        host.router.navigate({ type: "session", sessionID: "ses_other" })
+        host.router.navigate({ type: "session", sessionID: host.parent.id })
+      }
+      release.resolve()
+      await pending
+
+      // then
+      expect(host.router.current()).toEqual({ type: "session", sessionID: host.parent.id })
+      expect(host.choices).toHaveLength(phase.endsWith("while listing") ? 0 : 1)
+      expect(host.shown).toHaveLength(1)
+      await cleanup()
+    },
+  )
+
+  it("allows a new route's chooser while preserving its lock when an older list finishes", async () => {
+    // given
+    const host = recordingHost()
+    const nextParent = { ...host.parent, id: "ses_next_parent" }
+    const nextSide = { ...host.side, id: "ses_next_side", metadata: { omoV2SideParentID: nextParent.id } }
+    host.sessions.set(nextParent.id, nextParent)
+    host.sessions.set(nextSide.id, nextSide)
+    const firstListed = Promise.withResolvers<void>()
+    const secondListed = Promise.withResolvers<void>()
+    const releaseFirst = Promise.withResolvers<void>()
+    const releaseSecond = Promise.withResolvers<void>()
+    let listings = 0
+    host.session.list = async () => {
+      if (++listings === 1) {
+        firstListed.resolve()
+        await releaseFirst.promise
+      } else if (listings === 2) {
+        secondListed.resolve()
+        await releaseSecond.promise
+      }
+      return { data: [host.side, nextSide], cursor: {} }
+    }
+    const cleanup = await setupHost(host)
+    const chooser = slashCommand(host, "omo-sides")
+    host.router.navigate({ type: "session", sessionID: host.parent.id })
+
+    try {
+      // when
+      const first = chooser.run()
+      await Promise.race([firstListed.promise, Promise.resolve(first).then(() => { throw new Error("No first listing") })])
+      host.router.navigate({ type: "session", sessionID: nextParent.id })
+      const second = chooser.run()
+      await Promise.race([secondListed.promise, Promise.resolve(second).then(() => { throw new Error("No second listing") })])
+      releaseFirst.resolve()
+      await first
+      await chooser.run()
+
+      // then
+      expect(host.choices).toEqual([])
+      releaseSecond.resolve()
+      await second
+      expect(host.choices.map(({ options }) => options.map(({ value }) => value))).toEqual([[nextSide.id]])
+      expect(host.router.current()).toEqual({ type: "session", sessionID: nextSide.id })
     } finally {
       releaseFirst.resolve()
       releaseSecond.resolve()

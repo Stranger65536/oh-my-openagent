@@ -10,6 +10,7 @@ export function createSessionHookTestHost(
     prompt: new Set(),
     context: new Set(),
     compaction: new Set(),
+    "experimental.model.resolve": new Set(),
   }
   const session = {
     context,

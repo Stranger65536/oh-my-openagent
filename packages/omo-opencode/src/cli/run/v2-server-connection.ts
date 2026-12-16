@@ -64,7 +64,8 @@ export async function startV2Server(binary: string, options: { port: number; sig
         pid = await readV2ServerPid(client, startup)
       } catch (error) {
         startup.throwIfAborted()
-        if (error instanceof V2HttpError || error instanceof SyntaxError) throw error
+        // Stock binds before it is ready and reports that window with HTTP 503.
+        if ((error instanceof V2HttpError && error.status !== 503) || error instanceof SyntaxError) throw error
       }
       if (pid !== undefined && launcher !== undefined) {
         if (!(await belongsToLauncher(pid, launcher, startup)) || child.exitCode !== null) {

@@ -3,11 +3,11 @@ import type { Context, KeymapCommand } from "@opencode/plugin/tui/context"
 const SIDE_PARENT_KEY = "omoV2SideParentID"
 type Session = NonNullable<ReturnType<Context["data"]["session"]["get"]>>
 
-function isSessionID(id: unknown): id is string {
+export function isSessionID(id: unknown): id is string {
   return typeof id === "string" && id.startsWith("ses")
 }
 
-function sameLocation(left: Session, right: Session): boolean {
+export function sameLocation(left: Session, right: Session): boolean {
   return left.projectID === right.projectID && left.location.directory === right.location.directory
 }
 
@@ -30,6 +30,10 @@ function isFreshSideSession(side: Session, parent: Session): boolean {
   return isSessionID(side.id) && sideParentID(side) === parent.id && sameLocation(side, parent)
 }
 
+export function isUsableSideParent(parent: Session, sessionID: string): boolean {
+  return parent.id === sessionID && parent.metadata?.[SIDE_PARENT_KEY] === undefined
+}
+
 export function createSideSessionCommands(
   { client, ui }: Context,
   isActive: () => boolean,
@@ -46,8 +50,6 @@ export function createSideSessionCommands(
     return () => currentSession() === sessionID && routeGeneration() === generation
   }
   const getParent = (sessionID: string) => session.get({ sessionID })
-  const isUsableParent = (parent: Session, sessionID: string) =>
-    parent.id === sessionID && parent.metadata?.[SIDE_PARENT_KEY] === undefined
   const showWarning = (message: string) => ui.toast.show({ title: "OmO BTW preview", message, variant: "warning" })
 
   return [
@@ -66,7 +68,7 @@ export function createSideSessionCommands(
         try {
           const originalParent = await getParent(parentID)
           if (!isCurrent()) return
-          if (!isUsableParent(originalParent, parentID)) {
+          if (!isUsableSideParent(originalParent, parentID)) {
             showWarning("Return to the original session before opening another side session.")
             return
           }
@@ -79,7 +81,7 @@ export function createSideSessionCommands(
           if (!question?.trim() || !isCurrent()) return
           const parent = hasQuery ? originalParent : await getParent(parentID)
           if (!isCurrent()) return
-          if (!isUsableParent(parent, parentID) || !sameLocation(parent, originalParent)) {
+          if (!isUsableSideParent(parent, parentID) || !sameLocation(parent, originalParent)) {
             showWarning("The original session is unavailable in this location.")
             return
           }
@@ -95,7 +97,7 @@ export function createSideSessionCommands(
           if (!isCurrent()) return
           const latestParent = await getParent(parentID)
           if (!isCurrent()) return
-          if (!isUsableParent(latestParent, parentID) || !sameLocation(latestParent, parent) ||
+          if (!isUsableSideParent(latestParent, parentID) || !sameLocation(latestParent, parent) ||
             !sameAgentAndModel(latestParent, parent) ||
             JSON.stringify(latestParent.permissions) !== JSON.stringify(parent.permissions)) {
             showWarning("The original session changed while opening the side session.")
@@ -135,7 +137,7 @@ export function createSideSessionCommands(
           }
           const parent = await session.get({ sessionID: parentID })
           if (!isCurrent()) return
-          if (!isUsableParent(parent, parentID) || !sameLocation(parent, side)) {
+          if (!isUsableSideParent(parent, parentID) || !sameLocation(parent, side)) {
             showWarning("The original session is unavailable in this location.")
             return
           }

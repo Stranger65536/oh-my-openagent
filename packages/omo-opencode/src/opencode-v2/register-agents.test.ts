@@ -4,6 +4,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { Agent, Model, Provider, type Plugin } from "@opencode/plugin"
 import type { AgentEditor } from "@opencode/plugin/promise/agent"
+import type { SessionModelResolve } from "@opencode/plugin/promise/session"
 import { CallID, type Info, type ToolHooks } from "@opencode/plugin/promise/tool"
 import { JSON_ERROR_REMINDER } from "../hooks/json-error-recovery"
 import { createMcpTestHost } from "./mcp-test-host"
@@ -29,6 +30,8 @@ function createHost(directory: string, models = [availableModel], defaultAgent =
   let notify: ((event: { type: string; location: { directory: string } }) => void) | undefined
   let finishRefresh: (() => void) | undefined
   const tools = createToolHookTestHost(nativeTools)
+  const sessions = createSessionHookTestHost()
+  let session: { model?: Model.Ref; parentID?: string } = {}
   const reload = () => {
     const agents = new Map<string, ReturnType<AgentEditor["list"]>[number]>([
       ["explore", { ...structuredClone(native), mode: nativeMode }],
@@ -57,6 +60,9 @@ function createHost(directory: string, models = [availableModel], defaultAgent =
     options: { experimentalV2: true },
     location: { directory },
     agent: {
+      async get({ agentID }: { agentID: string }) {
+        return { data: roster.find(({ id }) => id === agentID) }
+      },
       async transform(transform: (editor: AgentEditor) => void) {
         expect(replay).toBeUndefined()
         replay = transform
@@ -83,7 +89,7 @@ function createHost(directory: string, models = [availableModel], defaultAgent =
       },
     },
     tool: tools.tool,
-    session: createSessionHookTestHost().session,
+    session: { ...sessions.session, get: async () => session },
     mcp: createMcpTestHost().mcp,
     event: {
       async *subscribe({ signal, types }: { signal: AbortSignal; types: string[] }) {
@@ -104,6 +110,19 @@ function createHost(directory: string, models = [availableModel], defaultAgent =
   return {
     ctx,
     tools,
+    setSession(value: typeof session) {
+      session = value
+    },
+    async resolveModel(kind: SessionModelResolve["kind"] = "primary") {
+      const event = {
+        sessionID: "session-fixture" as SessionModelResolve["sessionID"],
+        agent: Agent.ID.make("build"),
+        kind,
+        model: { providerID: availableModel.providerID, id: availableModel.id },
+      }
+      await sessions.dispatch("experimental.model.resolve", event)
+      return event.model
+    },
     get: (id: string) => roster.find((agent) => agent.id === id),
     defaultAgent: () => defaultAgent,
     async finishTool(text: string, tool = "edit") {
@@ -346,6 +365,140 @@ describe("OpenCode 2 preview roster", () => {
       expect(host.defaultAgent()).toBe("custom")
     } finally {
       await cleanup?.()
+    }
+  })
+})
+
+describe("OpenCode 2 preview model selection", () => {
+  const preferred = {
+    ...availableModel,
+    id: Model.ID.make("configured"),
+    variants: [{ id: Model.VariantID.make("high") }],
+  }
+  const base = { providerID: "fixture", id: "worker" }
+  const selected = { providerID: "fixture", id: "configured", variant: "high" }
+  const agents = { build: { model: "fixture/configured(high)" } }
+
+  test("selects a catalog model and variant only for unpinned top-level primary requests", async () => {
+    // given
+    const fixture = project()
+    writeFileSync(fixture.configFile, JSON.stringify({ "[opencode]": { agents } }))
+    const host = createHost(fixture.directory, [availableModel, preferred])
+    const dispose = await opencodeV2Server.setup(host.ctx)
+    try {
+      // when / then
+      expect(await host.resolveModel()).toEqual(selected)
+      for (const kind of ["title", "compaction", "generate"] as const) {
+        expect(await host.resolveModel(kind)).toEqual(base)
+      }
+      host.setSession({ model: Model.Ref.make(availableModel) })
+      expect(await host.resolveModel()).toEqual(base)
+      host.setSession({ parentID: "parent-fixture" })
+      expect(await host.resolveModel()).toEqual(base)
+      host.setSession({})
+    } finally {
+      await dispose?.()
+    }
+    expect(await host.resolveModel()).toEqual(base)
+  })
+
+  test.each([
+    { label: "agent alias", model: "fixture/configured", variants: ["high"], expected: selected },
+    {
+      label: "inherited category alias beats inline variant",
+      model: "fixture/configured(low)",
+      variants: ["low", "high"],
+      expected: selected,
+      site: { agents: { build: { category: "local" } }, categories: { local: { model: "preview" } } },
+    },
+    {
+      label: "agent reasoning beats deprecated variant",
+      model: "fixture/configured",
+      variants: ["low", "high"],
+      expected: selected,
+      site: { agents: { build: { model: "preview", reasoning: "high", variant: "low" } } },
+    },
+    { label: "unsupported variant", model: "fixture/configured(low)", variants: ["low"], expected: base },
+    {
+      label: "unadvertised auto keeps the model switch",
+      model: "fixture/configured",
+      reasoning: "auto",
+      variants: ["high"],
+      expected: { providerID: "fixture", id: "configured" },
+    },
+    {
+      label: "advertised auto keeps its variant",
+      model: "fixture/configured",
+      reasoning: "auto",
+      variants: ["auto", "high"],
+      expected: { providerID: "fixture", id: "configured", variant: "auto" },
+    },
+  ])("honors canonical catalog reasoning: $label", async ({ model, reasoning = "high", variants, expected, site }) => {
+    // given
+    const fixture = project()
+    writeFileSync(fixture.configFile, JSON.stringify({
+      models: { preview: { model, reasoning } },
+      "[opencode]": site ?? { agents: { build: { model: "preview" } } },
+    }))
+    const host = createHost(fixture.directory, [
+      availableModel,
+      { ...preferred, variants: variants.map((id) => ({ id: Model.VariantID.make(id) })) },
+    ])
+    const dispose = await opencodeV2Server.setup(host.ctx)
+    try {
+      // when / then
+      expect(await host.resolveModel()).toEqual(expected)
+    } finally {
+      await dispose?.()
+    }
+  })
+
+  test("reevaluates the catalog and rejects withdrawn, disabled or cross-provider policy", async () => {
+    // given
+    const fixture = project()
+    const writeConfig = (config: object) => writeFileSync(fixture.configFile, JSON.stringify({ "[opencode]": config }))
+    writeConfig({ agents })
+    const host = createHost(fixture.directory, [availableModel, preferred])
+    const dispose = await opencodeV2Server.setup(host.ctx)
+    try {
+      expect(await host.resolveModel()).toEqual(selected)
+
+      // when / then
+      host.changeCatalog([availableModel, { ...preferred, enabled: false }])
+      expect(await host.resolveModel()).toEqual(base)
+      host.changeCatalog([availableModel])
+      expect(await host.resolveModel()).toEqual(base)
+      host.changeCatalog([availableModel, preferred])
+      writeConfig({ disabled_providers: ["FIXTURE"], agents })
+      expect(await host.resolveModel()).toEqual(base)
+      writeConfig({
+        disabled_providers: ["foreign"],
+        agents: { build: { model: "foreign/configured", fallback_models: ["fixture/configured(high)"] } },
+      })
+      expect(await host.resolveModel()).toEqual(base)
+      writeConfig({ agents: { build: { model: "foreign/configured" } } })
+      expect(await host.resolveModel()).toEqual(base)
+      writeConfig({ agents: { build: { model: "fixture/configured", variant: "missing" } } })
+      expect(await host.resolveModel()).toEqual(base)
+      writeFileSync(fixture.configFile, "{ malformed")
+      expect(await host.resolveModel()).toEqual(base)
+      writeConfig({
+        agents: { build: { category: "local" } },
+        categories: { local: { model: "fixture/configured", variant: "high" } },
+      })
+      expect(await host.resolveModel()).toEqual(selected)
+      const readCatalog = host.ctx.model.list.bind(host.ctx.model)
+      const list = spyOn(host.ctx.model, "list").mockImplementationOnce(async (...args) => {
+        writeConfig({})
+        return readCatalog(...args)
+      })
+      try {
+        expect(await host.resolveModel()).toEqual(base)
+      } finally {
+        list.mockRestore()
+      }
+    } finally {
+      await dispose?.()
     }
   })
 })

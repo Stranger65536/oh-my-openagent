@@ -4,8 +4,11 @@ import { validatePluginConfig } from "../config/validate"
 import { log } from "../shared/logger"
 import { buildAgentRoster } from "./build-agent-roster"
 
-export function readRosterConfig(directory: string): { config: OhMyOpenCodeConfig | undefined; valid: boolean } {
-  const result = validatePluginConfig(directory, process.env, ({ error }) => log("[opencode-v2] " + error))
+export function readRosterConfig(
+  directory: string,
+  options?: Parameters<typeof validatePluginConfig>[3],
+): { config: OhMyOpenCodeConfig | undefined; valid: boolean } {
+  const result = validatePluginConfig(directory, process.env, ({ error }) => log("[opencode-v2] " + error), options)
   if (!result.unreadable && !result.droppedValues) return { config: result.config, valid: result.valid }
   log("[opencode-v2] ignored incomplete OmO config for the roster", { path: result.path })
   return { config: undefined, valid: result.valid }

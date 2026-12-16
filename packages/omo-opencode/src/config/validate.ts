@@ -204,6 +204,7 @@ export function validatePluginConfig(
   directory: string,
   environment: OmoConfigEnv = process.env,
   reportProviderError?: Parameters<typeof applyDisabledProviders>[1],
+  options?: { substituteDisabledProviderModels: boolean },
 ): PluginConfigValidation {
   const chain = loadOmoOpenCodeConfigChain(directory, environment)
   const homeDir = environment.HOME ?? environment.USERPROFILE
@@ -228,10 +229,9 @@ export function validatePluginConfig(
   const userConfig = parseConfig(
     prunePluginView({ config: chain.protectedUserView, homeDir, keyPrefix: "", path: "" }).config,
   )
-  const config = applyDisabledProviders(
-    materializeAgentModelChains(protectUserFields(mergeViews(views), userConfig)),
-    reportProviderError,
-  )
+  const merged = materializeAgentModelChains(protectUserFields(mergeViews(views), userConfig))
+  const config =
+    options?.substituteDisabledProviderModels === false ? merged : applyDisabledProviders(merged, reportProviderError)
   warnLegacyUlwExecuteKey(chain.views)
   if (config.skills) {
     const owner = chain.views.findLast((view) => Object.hasOwn(view.config, "skills"))

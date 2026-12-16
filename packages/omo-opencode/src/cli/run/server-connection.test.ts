@@ -135,7 +135,7 @@ describe("public host discovery", () => {
   }, 8000)
 })
 
-function makeV2Launcher(directory: string, listen: boolean, controlUrl?: string): string {
+function makeV2Launcher(directory: string, listen: boolean, controlUrl?: string, firstInfoStatus = 200): string {
   const script = join(directory, "fixture.ts")
   writeFileSync(script, `
     if (process.argv.includes("--version")) {
@@ -149,11 +149,14 @@ function makeV2Launcher(directory: string, listen: boolean, controlUrl?: string)
       : ${listen}
     if (listen === "exit") process.exit(1)
     if (listen) {
+      let infoStatus = ${firstInfoStatus}
       const server = Bun.serve({
         port, hostname: "127.0.0.1",
         fetch(request) {
           if (new URL(request.url).pathname === "/stop") setImmediate(() => process.exit(0))
-          return Response.json({ version: "2.5.1", pid: process.pid, urls: [server.url.href] })
+          const status = infoStatus
+          infoStatus = 200
+          return Response.json({ version: "2.5.1", pid: process.pid, urls: [server.url.href] }, { status })
         },
       })
     }
@@ -165,6 +168,28 @@ function makeV2Launcher(directory: string, listen: boolean, controlUrl?: string)
   writeFileSync(launcher, windows ? `@echo off\r\n${exec} %*\r\n` : `#!/bin/sh\nexec ${exec} "$@"\n`, { mode: 0o755 })
   return launcher
 }
+
+it("waits for an owned V2 listener that first returns HTTP 503", async () => {
+  // given
+  const home = mkdtempSync(join(tmpdir(), "omo-cli-readiness-"))
+  const reserved = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response(null) })
+  const port = reserved.port!
+  await reserved.stop(true)
+  const launcher = makeV2Launcher(home, true, undefined, 503)
+  let owned: Awaited<ReturnType<typeof startV2Server>> | undefined
+  try {
+    // when
+    owned = await startV2Server(launcher, { port, signal: AbortSignal.timeout(5000) })
+
+    // then
+    expect(await owned.client.request("info")).toMatchObject({ version: "2.5.1" })
+    await owned.server.close()
+    await expect(fetch(`http://127.0.0.1:${port}/api/info`)).rejects.toThrow()
+  } finally {
+    await owned?.server.close()
+    rmSync(home, { recursive: true, force: true })
+  }
+}, 9000)
 
 it("refuses owned readiness when a different process answers the port", async () => {
   // given

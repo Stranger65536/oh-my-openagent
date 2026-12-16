@@ -267,7 +267,7 @@ test("restores full guidance only in primary requests after the summary checkpoi
   const activation = await host.admit("ulw for this fixture")
   host.settle("sisyphus")
   const compaction = await host.compact("completed")
-  expect(compaction.system).toEqual([])
+  expect(compaction.system.some(({ text }) => text.includes("<ultrawork-mode>"))).toBe(false)
   expect(userParts(compaction)).toEqual([[activation.text]])
   const resumed = await host.admit("Continue the fixture")
   const gemini = Model.Ref.parse(`${Provider.ID.google}/gemini-3-pro`)

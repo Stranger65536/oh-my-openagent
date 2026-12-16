@@ -1,5 +1,7 @@
 import type { Context, KeymapCommand } from "@opencode/plugin/tui/context"
 
+import type { BeginPicker } from "./tui-picker-invocation"
+
 export const OMO_CHILD_PICKER = "omo.children"
 type Sessions = Context["client"]["session"]
 type Session = Awaited<ReturnType<Sessions["get"]>>
@@ -18,9 +20,8 @@ const outcomes = { succeeded: "Succeeded", failed: "Failed", interrupted: "Inter
 export function createChildPickerCommand(
   { client: { session }, keymap, ui }: Context,
   signal: AbortSignal,
-  routeGeneration: () => number,
+  beginPicker: BeginPicker,
 ): KeymapCommand {
-  let pendingGeneration: number | undefined
   const currentSession = () => {
     const route = ui.router.current()
     return !signal.aborted && route.type === "session" && route.sessionID.startsWith("ses") ? route.sessionID : undefined
@@ -42,11 +43,11 @@ export function createChildPickerCommand(
 
   async function pick(): Promise<void> {
     const parentID = currentSession()
-    const generation = routeGeneration()
-    if (!parentID || pendingGeneration === generation) return
-    const isCurrent = () => currentSession() === parentID && routeGeneration() === generation
+    if (!parentID) return
+    const invocation = beginPicker()
+    if (!invocation) return
+    const isCurrent = () => currentSession() === parentID && invocation.isCurrent()
     const request = { signal }
-    pendingGeneration = generation
     try {
       const parent = await session.get({ sessionID: parentID }, request)
       if (!isCurrent()) return
@@ -106,7 +107,7 @@ export function createChildPickerCommand(
     } catch {
       if (isCurrent()) warning("Could not load native child sessions.")
     } finally {
-      if (pendingGeneration === generation) pendingGeneration = undefined
+      invocation.release()
     }
   }
 }

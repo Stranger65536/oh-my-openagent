@@ -3,6 +3,8 @@ import * as Plugin from "@opencode/plugin/tui/plugin"
 import { OPENCODE_V2_NOTICE_DURATION_MS, OPENCODE_V2_NOTICE_MESSAGE, OPENCODE_V2_NOTICE_TITLE } from "./startup-notice"
 import { createChildPickerCommand } from "./tui-child-picker"
 import { subscribeToSessionToasts } from "./tui-notifications"
+import { createPickerInvocations } from "./tui-picker-invocation"
+import { createSidePickerCommand } from "./tui-side-picker"
 import { createSideSessionCommands } from "./tui-side-session"
 import { createPanelCommand, registerTuiSlots, OMO_PANEL } from "./tui-view"
 
@@ -54,9 +56,11 @@ export const opencodeV2Tui = Plugin.define({
         return undefined
       },
     })
+    const beginPicker = createPickerInvocations(() => routeGeneration)
     const commands = [
       createPanelCommand(context, isActive),
-      createChildPickerCommand(context, activation.signal, () => routeGeneration),
+      createChildPickerCommand(context, activation.signal, () => beginPicker("child")),
+      createSidePickerCommand(context, activation.signal, () => beginPicker("side")),
       ...createSideSessionCommands(context, isActive, () => routeGeneration),
     ]
     // Slash autocomplete has its own input mode and only lists reachable commands.
