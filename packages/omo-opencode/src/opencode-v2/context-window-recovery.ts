@@ -54,8 +54,8 @@ export async function registerContextWindowRecovery(
   }
 
   // shortcut: public V2 APIs cannot truncate persisted tool output or rewrite persisted empty/placeholder
-  // messages. Request-time pruning via context/compaction hooks is possible but deferred; V1 aggressive/dynamic
-  // truncation and empty-content persistence recovery are omitted from this slice.
+  // messages. Request-time aggressive pruning and empty-content repair live in context-window-pruning.ts;
+  // V1 persisted tool-result truncation and empty-content persistence recovery stay omitted from this slice.
   async function triggerCompaction(
     sessionID: string,
     source: string,

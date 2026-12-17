@@ -1,12 +1,12 @@
-import type { PluginInput } from "@opencode-ai/plugin"
 import { playLinuxSessionNotificationSound } from "./session-notification-linux"
 import { logOperationFailure } from "./session-notification-log"
 import { playMacosSessionNotificationSound } from "./session-notification-macos"
 import type { Platform } from "./session-notification-platform"
+import type { NotificationCommandContext } from "./session-notification-runner"
 import { playWindowsSessionNotificationSound } from "./session-notification-windows"
 
 export async function playSessionNotificationSound(
-  ctx: PluginInput,
+  ctx: NotificationCommandContext,
   platform: Platform,
   soundPath: string,
 ): Promise<void> {

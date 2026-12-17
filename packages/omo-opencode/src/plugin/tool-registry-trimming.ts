@@ -2,7 +2,7 @@ import type { ToolsRecord } from "./types"
 
 import { log } from "../shared"
 
-const LOW_PRIORITY_TOOL_ORDER = [
+export const LOW_PRIORITY_TOOL_ORDER = [
   "session_list",
   "session_read",
   "session_search",

@@ -10,11 +10,15 @@ type ShellCommand = Promise<unknown> & {
 
 type ShellRunner = NonNullable<PluginInput["$"]>
 
+export type NotificationCommandContext = {
+  readonly $?: PluginInput["$"]
+}
+
 type ShellFailureMode = "throw" | "nothrow"
 
 let hasLoggedUnavailableShellHelper = false
 
-function getShellRunner(ctx: PluginInput): ShellRunner | undefined {
+function getShellRunner(ctx: NotificationCommandContext): ShellRunner | undefined {
   if (typeof ctx.$ === "function") return ctx.$
 
   if (!hasLoggedUnavailableShellHelper) {
@@ -50,7 +54,7 @@ async function runExecFile(commandPath: string, args: readonly string[]): Promis
 }
 
 export async function runNotificationCommand(
-  ctx: PluginInput,
+  ctx: NotificationCommandContext,
   commandPath: string,
   args: readonly string[],
   shellCommand: (shell: ShellRunner) => ShellCommand,

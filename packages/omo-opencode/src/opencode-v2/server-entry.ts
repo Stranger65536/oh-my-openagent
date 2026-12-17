@@ -2,12 +2,15 @@ import * as Plugin from "@opencode/plugin/promise/plugin"
 
 import { log } from "../shared/logger"
 import { registerAgentUsageReminder } from "./agent-usage-reminder"
+import { registerAstGrepSgProvision } from "./ast-grep-sg-provision"
 import { registerBashToolGuards } from "./bash-tool-guards"
 import { registerCompactionHooks } from "./compaction-hooks"
 import { registerCommentChecker } from "./comment-checker"
 import { registerContextInjection } from "./context-injection"
 import { registerContextWindowRecovery } from "./context-window-recovery"
+import { registerContextWindowPruning } from "./context-window-pruning"
 import { registerEditErrorRecovery } from "./edit-error-recovery"
+import { registerFsyncSkipWarning } from "./fsync-skip-warning"
 import { registerGoalContinuation } from "./goal-continuation"
 import { registerGoalTools } from "./goal-tools"
 import { registerGoalUsage } from "./goal-usage"
@@ -16,6 +19,7 @@ import { registerInteractiveBashTool } from "./interactive-bash-tool"
 import { registerJsonErrorRecovery } from "./json-error-recovery"
 import { registerKeywordHooks } from "./keyword-hooks"
 import { registerLookAtTool } from "./look-at-tool"
+import { registerMaxToolsTrimming } from "./max-tools-trimming"
 import { registerMcpDefaults } from "./mcp-defaults"
 import { registerMessageHistoryValidation } from "./message-history"
 import { registerModelFallback } from "./model-fallback"
@@ -30,6 +34,7 @@ import { registerQuestionLabelTruncator } from "./question-label-truncator"
 import { registerReadImageResizer } from "./read-image-resizer"
 import { readRosterConfig, registerAgents } from "./register-agents"
 import { registerSearchCompatibility } from "./search-compatibility"
+import { registerSessionNotification } from "./session-notification-register"
 import { registerSessionTools } from "./session-tools"
 import { registerSideParentContext } from "./side-parent-context"
 import { OPENCODE_V2_NOTICE_MESSAGE } from "./startup-notice"
@@ -111,6 +116,8 @@ export const opencodeV2Server = Plugin.define({
       if (cleanupSideParentContext) cleanups.push(cleanupSideParentContext)
       const cleanupMessageHistory = await registerMessageHistoryValidation(context, hookConfig)
       if (cleanupMessageHistory) cleanups.push(cleanupMessageHistory)
+      const cleanupContextWindowPruning = await registerContextWindowPruning(context, hookConfig)
+      if (cleanupContextWindowPruning) cleanups.push(cleanupContextWindowPruning)
       const cleanupSearch = await registerSearchCompatibility(context, hookConfig)
       if (cleanupSearch) cleanups.push(cleanupSearch)
       const cleanupMonitorTools = await registerMonitorTools(context, hookConfig)
@@ -137,10 +144,18 @@ export const opencodeV2Server = Plugin.define({
       if (cleanupTeamTools) cleanups.push(cleanupTeamTools)
       const cleanupSessionTools = await registerSessionTools(context, hookConfig)
       if (cleanupSessionTools) cleanups.push(cleanupSessionTools)
+      const cleanupSessionNotification = await registerSessionNotification(context, hookConfig)
+      if (cleanupSessionNotification) cleanups.push(cleanupSessionNotification)
       const cleanupLookAt = await registerLookAtTool(context, hookConfig)
       if (cleanupLookAt) cleanups.push(cleanupLookAt)
       const cleanupTodoContinuation = await registerTodoContinuation(context, hookConfig)
       if (cleanupTodoContinuation) cleanups.push(cleanupTodoContinuation)
+      const cleanupAstGrepSgProvision = await registerAstGrepSgProvision(context, hookConfig)
+      if (cleanupAstGrepSgProvision) cleanups.push(cleanupAstGrepSgProvision)
+      const cleanupFsyncSkipWarning = await registerFsyncSkipWarning(context, hookConfig)
+      if (cleanupFsyncSkipWarning) cleanups.push(cleanupFsyncSkipWarning)
+      const cleanupMaxTools = await registerMaxToolsTrimming(context, hookConfig)
+      if (cleanupMaxTools) cleanups.push(cleanupMaxTools)
       log(
         config
           ? "[opencode-v2] preview loaded; most OmO tools and workflow hooks are unavailable"

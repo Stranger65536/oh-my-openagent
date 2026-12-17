@@ -14,7 +14,13 @@ import { getAgentConfigKey } from "../shared/agent-display-names"
 import { isProviderDisabled } from "../shared/disabled-providers"
 
 export type FallbackPolicy =
-  | { readonly mode: "runtime"; readonly retryOnErrors: readonly number[]; readonly maxFallbackAttempts: number }
+  | {
+      readonly mode: "runtime"
+      readonly retryOnErrors: readonly number[]
+      readonly maxFallbackAttempts: number
+      readonly cooldownSeconds: number
+      readonly restorePrimaryAfterCooldown: boolean
+    }
   | { readonly mode: "model" }
 
 export type FallbackCandidate = { readonly providerID: string; readonly id: string; readonly variant?: string }
@@ -37,6 +43,26 @@ export function requestKey(sessionID: string, providerID: string, id: string): s
   return `${sessionID}\0${providerID.toLowerCase()}\0${canonicalModelID(id)}`
 }
 
+export function failureKey(ref: {
+  readonly providerID: string
+  readonly id: string
+  readonly variant?: string
+}): string {
+  const base = modelKey(ref.providerID, ref.id)
+  return ref.variant === undefined ? base : `${base}(${ref.variant})`
+}
+
+export function isFailureInCooldown(
+  failed: ReadonlyMap<string, number>,
+  key: string,
+  now: number,
+  cooldownSeconds: number,
+): boolean {
+  const failedAt = failed.get(key)
+  if (failedAt === undefined) return false
+  return now - failedAt < cooldownSeconds * 1000
+}
+
 export function resolveFallbackPolicy(config: OhMyOpenCodeConfig | undefined): FallbackPolicy | undefined {
   if (!config) return undefined
   const disabledHooks = config.disabled_hooks ?? []
@@ -47,6 +73,9 @@ export function resolveFallbackPolicy(config: OhMyOpenCodeConfig | undefined): F
       mode: "runtime",
       retryOnErrors: runtime.retry_on_errors ?? DEFAULT_CONFIG.retry_on_errors,
       maxFallbackAttempts: runtime.max_fallback_attempts ?? DEFAULT_CONFIG.max_fallback_attempts,
+      cooldownSeconds: runtime.cooldown_seconds ?? DEFAULT_CONFIG.cooldown_seconds,
+      restorePrimaryAfterCooldown:
+        runtime.restore_primary_after_cooldown ?? DEFAULT_CONFIG.restore_primary_after_cooldown,
     }
   }
   if (config.model_fallback === true && !disabledHooks.includes("model-fallback")) return { mode: "model" }
@@ -114,10 +143,20 @@ export function nextFallbackCandidate(input: {
   models: readonly CatalogModel[]
   tried: ReadonlySet<string>
   attempts: number
+  failed?: ReadonlyMap<string, number>
+  now?: number
 }): FallbackCandidate | undefined {
   if (input.policy.mode === "runtime" && input.attempts >= input.policy.maxFallbackAttempts) return undefined
+  const now = input.now ?? Date.now()
   for (const candidate of sameProviderCandidates(input.config, input.policy, input.agentID, input.providerID)) {
     if (input.tried.has(modelKey(candidate.providerID, candidate.id))) continue
+    if (
+      input.policy.mode === "runtime" &&
+      input.failed &&
+      isFailureInCooldown(input.failed, failureKey(candidate), now, input.policy.cooldownSeconds)
+    ) {
+      continue
+    }
     if (isProviderDisabled(`${candidate.providerID}/${candidate.id}`, input.config.disabled_providers ?? [])) continue
     const target = input.models.find(
       (model) => model.enabled && model.providerID === candidate.providerID && model.id === candidate.id,

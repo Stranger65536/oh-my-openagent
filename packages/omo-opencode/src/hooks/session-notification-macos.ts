@@ -1,10 +1,13 @@
-import type { PluginInput } from "@opencode-ai/plugin"
 import { escapeAppleScriptText } from "./session-notification-formatting"
 import { logCommandFailure } from "./session-notification-log"
-import { runNotificationCommand } from "./session-notification-runner"
+import { type NotificationCommandContext, runNotificationCommand } from "./session-notification-runner"
 import { getAfplayPath, getCmuxPath, getOsascriptPath, getTerminalNotifierPath } from "./session-notification-utils"
 
-export async function sendMacosSessionNotification(ctx: PluginInput, title: string, message: string): Promise<void> {
+export async function sendMacosSessionNotification(
+  ctx: NotificationCommandContext,
+  title: string,
+  message: string,
+): Promise<void> {
   const cmuxPath = await getCmuxPath()
   if (cmuxPath) {
     try {
@@ -66,7 +69,10 @@ export async function sendMacosSessionNotification(ctx: PluginInput, title: stri
   )
 }
 
-export async function playMacosSessionNotificationSound(ctx: PluginInput, soundPath: string): Promise<void> {
+export async function playMacosSessionNotificationSound(
+  ctx: NotificationCommandContext,
+  soundPath: string,
+): Promise<void> {
   const afplayPath = await getAfplayPath()
   if (!afplayPath) return
   await runNotificationCommand(ctx, afplayPath, [soundPath], (shell) => shell`${afplayPath} ${soundPath}`)
