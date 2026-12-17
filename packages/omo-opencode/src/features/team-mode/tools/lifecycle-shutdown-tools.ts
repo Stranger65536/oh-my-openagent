@@ -74,7 +74,7 @@ export function createTeamDeleteTool(
 
 export function createTeamShutdownRequestTool(
   config: TeamModeConfig,
-  client: OpencodeClient,
+  client: OpencodeClient | undefined,
   deps: TeamShutdownToolDeps = defaultTeamShutdownToolDeps,
 ): ToolDefinition {
   void client
@@ -100,7 +100,7 @@ export function createTeamShutdownRequestTool(
 
 export function createTeamApproveShutdownTool(
   config: TeamModeConfig,
-  client: OpencodeClient,
+  client: OpencodeClient | undefined,
   deps: TeamShutdownToolDeps = defaultTeamShutdownToolDeps,
 ): ToolDefinition {
   void client
@@ -127,7 +127,7 @@ export function createTeamApproveShutdownTool(
 
 export function createTeamRejectShutdownTool(
   config: TeamModeConfig,
-  client: OpencodeClient,
+  client: OpencodeClient | undefined,
   deps: TeamShutdownToolDeps = defaultTeamShutdownToolDeps,
 ): ToolDefinition {
   void client

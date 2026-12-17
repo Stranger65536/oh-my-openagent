@@ -3,12 +3,16 @@ import { isRecord } from "@oh-my-opencode/utils"
 
 import type { PluginContext } from "../../plugin/types"
 import { log, normalizeSDKResponse } from "../../shared"
+import { rememberLatest } from "../../shared/remember-latest"
 import { getBtwSideMetadata, type BtwSideMetadata } from "./metadata"
-import { boundBtwParentContext } from "./parent-context-budget"
+import { BTW_BOUNDARY_SENTINEL, boundBtwParentContext } from "./parent-context-budget"
 import { markBtwSideSession } from "./server-session-registry"
 
-export const BTW_BOUNDARY_SENTINEL = "<omo-btw-boundary>"
-export { BTW_PARENT_CONTEXT_MAX_BYTES, BTW_PARENT_CONTEXT_MAX_MESSAGES } from "./parent-context-budget"
+export {
+  BTW_BOUNDARY_SENTINEL,
+  BTW_PARENT_CONTEXT_MAX_BYTES,
+  BTW_PARENT_CONTEXT_MAX_MESSAGES,
+} from "./parent-context-budget"
 
 const MAX_METADATA_LOOKUP_ATTEMPTS = 2
 
@@ -57,14 +61,6 @@ export function createBtwSideContextInjectorHook(args: { client: PluginContext["
   const metadataCache = new Map<string, SideMetadataCacheEntry>()
   const parentContextCache = new Map<string, MessageWithParts[]>()
 
-  function rememberBounded<K, V>(cache: Map<K, V>, key: K, value: V, maxEntries: number): void {
-    if (!cache.has(key) && cache.size >= maxEntries) {
-      const oldestKey = cache.keys().next().value
-      if (oldestKey !== undefined) cache.delete(oldestKey)
-    }
-    cache.set(key, value)
-  }
-
   async function resolveMetadata(sessionID: string): Promise<BtwSideMetadata | undefined> {
     const cached = metadataCache.get(sessionID)
     if (cached !== undefined) return cached ?? undefined
@@ -85,7 +81,7 @@ export function createBtwSideContextInjectorHook(args: { client: PluginContext["
         })
         const metadata = getBtwSideMetadata(session)
         if (metadata) markBtwSideSession(sessionID)
-        rememberBounded(metadataCache, sessionID, metadata ?? null, MAX_METADATA_CACHE_ENTRIES)
+        rememberLatest(metadataCache, sessionID, metadata ?? null, MAX_METADATA_CACHE_ENTRIES)
         return metadata
       } catch (error) {
         lastError = error
@@ -123,7 +119,7 @@ export function createBtwSideContextInjectorHook(args: { client: PluginContext["
         return undefined
       }
       const bounded = boundBtwParentContext(parentMessages.slice(0, boundaryIndex + 1))
-      rememberBounded(parentContextCache, sideSessionID, bounded, MAX_PARENT_CONTEXT_CACHE_ENTRIES)
+      rememberLatest(parentContextCache, sideSessionID, bounded, MAX_PARENT_CONTEXT_CACHE_ENTRIES)
       return cloneMessages(bounded)
     } catch (error) {
       log("[btw-side] Failed to load parent context", {

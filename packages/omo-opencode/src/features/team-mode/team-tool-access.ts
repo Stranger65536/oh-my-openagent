@@ -48,24 +48,52 @@ export async function resolveTeamParticipant(sessionID: string, config: TeamMode
   return { role: "neither" }
 }
 
-export function isTeamParticipant(participant: TeamParticipant, teamRunId: string | undefined): boolean {
+const UNIVERSAL_TOOL_NAMES = new Set([
+  "team_send_message",
+  "team_task_create",
+  "team_task_list",
+  "team_task_update",
+  "team_task_get",
+  "team_status",
+])
+
+function isTeamParticipant(participant: TeamParticipant, teamRunId: string | undefined): boolean {
   return (participant.role === "lead" || participant.role === "member") && participant.teamRunId === teamRunId
 }
 
-export async function assertTeamToolParticipant(
-  toolName: string,
-  teamRunId: string | undefined,
-  sessionID: string | undefined,
-  config: TeamModeConfig,
-): Promise<void> {
-  if (toolName === "team_list") return
-  if (teamRunId === undefined) {
-    throw new Error(`team-mode tool ${toolName} requires teamRunId argument`)
+export function assertTeamToolGating(input: {
+  readonly toolName: string
+  readonly participant: TeamParticipant
+  readonly teamRunId?: string
+  readonly memberName?: string
+}): void {
+  const { toolName, participant, teamRunId, memberName } = input
+  if (toolName === "team_create") {
+    if (participant.role !== "neither") {
+      throw new Error(`team_create denied: session is already a participant of team ${participant.teamRunId}`)
+    }
+    return
   }
-  const participant =
-    sessionID === undefined
-      ? ({ role: "neither" } satisfies TeamParticipant)
-      : await resolveTeamParticipant(sessionID, config)
-  if (isTeamParticipant(participant, teamRunId)) return
-  throw new Error(`team-mode tool ${toolName} denied: not a participant of team ${teamRunId}`)
+  const isLeadOfTargetTeam = participant.role === "lead" && participant.teamRunId === teamRunId
+  const isTargetMember =
+    participant.role === "member" && participant.teamRunId === teamRunId && participant.memberName === memberName
+  if (toolName === "team_delete" || toolName === "team_shutdown_request") {
+    if (!isLeadOfTargetTeam) throw new Error(`${toolName} is lead-only`)
+    return
+  }
+  if (toolName === "team_approve_shutdown" || toolName === "team_reject_shutdown") {
+    if (!isLeadOfTargetTeam && !isTargetMember) {
+      throw new Error(`${toolName}: caller must be target member or team lead`)
+    }
+    return
+  }
+  if (toolName === "team_list") return
+  if (UNIVERSAL_TOOL_NAMES.has(toolName)) {
+    if (isTeamParticipant(participant, teamRunId)) return
+    throw new Error(
+      teamRunId === undefined
+        ? `team-mode tool ${toolName} requires teamRunId argument`
+        : `team-mode tool ${toolName} denied: not a participant of team ${teamRunId}`,
+    )
+  }
 }

@@ -7,21 +7,25 @@ import { registerContextInjection } from "./context-injection"
 import { registerEditErrorRecovery } from "./edit-error-recovery"
 import { registerGoalContinuation } from "./goal-continuation"
 import { registerGoalTools } from "./goal-tools"
+import { registerGoalUsage } from "./goal-usage"
 import { registerJsonErrorRecovery } from "./json-error-recovery"
 import { registerKeywordHooks } from "./keyword-hooks"
 import { registerMcpDefaults } from "./mcp-defaults"
 import { registerMessageHistoryValidation } from "./message-history"
 import { registerModelFallback } from "./model-fallback"
+import { registerModelFamilyGuards } from "./model-family-guards"
 import { registerModelSelection } from "./model-selection"
 import { registerMonitorTools } from "./monitor-tools"
 import { registerNotepadWriteGuard } from "./notepad-write-guard"
 import { registerPlanFormatValidator } from "./plan-format-validator"
+import { registerPreemptiveCompaction } from "./preemptive-compaction"
 import { registerPrometheusMdOnlyGuard } from "./prometheus-md-only"
 import { registerQuestionLabelTruncator } from "./question-label-truncator"
 import { registerReadImageResizer } from "./read-image-resizer"
 import { readRosterConfig, registerAgents } from "./register-agents"
 import { registerSearchCompatibility } from "./search-compatibility"
 import { registerSessionTools } from "./session-tools"
+import { registerSideParentContext } from "./side-parent-context"
 import { OPENCODE_V2_NOTICE_MESSAGE } from "./startup-notice"
 import { registerTaskTools } from "./task-tools"
 import { registerTeamInjectors } from "./team-injectors"
@@ -59,6 +63,8 @@ export const opencodeV2Server = Plugin.define({
       if (cleanupModelFallback) cleanups.push(cleanupModelFallback)
       const cleanupThinkMode = await registerThinkMode(context, hookConfig)
       if (cleanupThinkMode) cleanups.push(cleanupThinkMode)
+      const cleanupModelFamilyGuards = await registerModelFamilyGuards(context, hookConfig)
+      if (cleanupModelFamilyGuards) cleanups.push(cleanupModelFamilyGuards)
       const cleanupTruncation = await registerToolOutputTruncation(context, hookConfig)
       if (cleanupTruncation) cleanups.push(cleanupTruncation)
       const cleanupJsonErrorRecovery = await registerJsonErrorRecovery(context, hookConfig)
@@ -87,8 +93,12 @@ export const opencodeV2Server = Plugin.define({
       if (cleanupTeamInjectors) cleanups.push(cleanupTeamInjectors)
       const cleanupCompactionHooks = await registerCompactionHooks(context, hookConfig)
       if (cleanupCompactionHooks) cleanups.push(cleanupCompactionHooks)
+      const cleanupPreemptiveCompaction = await registerPreemptiveCompaction(context, hookConfig)
+      if (cleanupPreemptiveCompaction) cleanups.push(cleanupPreemptiveCompaction)
       const cleanupContextInjection = await registerContextInjection(context, hookConfig)
       if (cleanupContextInjection) cleanups.push(cleanupContextInjection)
+      const cleanupSideParentContext = await registerSideParentContext(context, hookConfig)
+      if (cleanupSideParentContext) cleanups.push(cleanupSideParentContext)
       const cleanupMessageHistory = await registerMessageHistoryValidation(context, hookConfig)
       if (cleanupMessageHistory) cleanups.push(cleanupMessageHistory)
       const cleanupSearch = await registerSearchCompatibility(context, hookConfig)
@@ -101,6 +111,8 @@ export const opencodeV2Server = Plugin.define({
       if (cleanupGoalTools) cleanups.push(cleanupGoalTools)
       const cleanupGoalContinuation = await registerGoalContinuation(context, hookConfig)
       if (cleanupGoalContinuation) cleanups.push(cleanupGoalContinuation)
+      const cleanupGoalUsage = await registerGoalUsage(context, hookConfig)
+      if (cleanupGoalUsage) cleanups.push(cleanupGoalUsage)
       const cleanupTaskTools = await registerTaskTools(context, hookConfig)
       if (cleanupTaskTools) cleanups.push(cleanupTaskTools)
       const cleanupTodoToolPolicy = await registerTodoToolPolicy(context, hookConfig)

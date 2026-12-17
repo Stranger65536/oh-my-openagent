@@ -1,5 +1,6 @@
 import type { Message, Part } from "@opencode-ai/sdk"
 
+export const BTW_BOUNDARY_SENTINEL = "<omo-btw-boundary>"
 export const BTW_PARENT_CONTEXT_MAX_BYTES = 64 * 1024
 export const BTW_PARENT_CONTEXT_MAX_MESSAGES = 64
 

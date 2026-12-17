@@ -37,7 +37,7 @@ const TeamSendMessageArgsSchema = z.object({
 
 export function createTeamSendMessageTool(
   config: TeamModeConfig,
-  client: LiveDeliveryClient,
+  client: LiveDeliveryClient | undefined,
   deps: TeamSendMessageToolDeps = defaultTeamSendMessageToolDeps,
 ): ToolDefinition {
   return tool({
@@ -99,27 +99,33 @@ export function createTeamSendMessageTool(
         throw new BroadcastNotPermittedError()
       }
 
-      const runtimeState = await deps.loadRuntimeState(teamRuntime.teamRunId, config)
-      const reservedRecipients = new Set<string>(
-        runtimeState.members
-          .filter((member) => shouldReserveRecipientMailbox(member, message, teamRuntime.senderName))
-          .map((member) => member.name),
-      )
+      let reservedRecipients: Set<string> | undefined
+      if (client) {
+        const runtimeState = await deps.loadRuntimeState(teamRuntime.teamRunId, config)
+        reservedRecipients = new Set<string>(
+          runtimeState.members
+            .filter((member) => shouldReserveRecipientMailbox(member, message, teamRuntime.senderName))
+            .map((member) => member.name),
+        )
+      }
 
       const result = await sendMessage(message, teamRuntime.teamRunId, config, {
         isLead: teamRuntime.isLead,
         activeMembers: teamRuntime.activeMembers,
-        reservedRecipients,
+        ...(reservedRecipients ? { reservedRecipients } : {}),
       })
 
-      try {
-        await deliverLive(client, message, teamRuntime.teamRunId, result.deliveredTo, config, targetDirectory, deps)
-      } catch (liveError) {
-        log("[team-mailbox] deliverLive top-level error (message already in inbox, safe to ignore)", {
-          error: liveError instanceof Error ? liveError.message : String(liveError),
-          teamRunId: teamRuntime.teamRunId,
-          messageId: message.messageId,
-        })
+      // shortcut: stock OpenCode 2.5.1 V2 exposes no plugin client, so absent client leaves messages in the inbox for the team mailbox injector on the next turn; restore live wake when a public V2 prompt client lands.
+      if (client) {
+        try {
+          await deliverLive(client, message, teamRuntime.teamRunId, result.deliveredTo, config, targetDirectory, deps)
+        } catch (liveError) {
+          log("[team-mailbox] deliverLive top-level error (message already in inbox, safe to ignore)", {
+            error: liveError instanceof Error ? liveError.message : String(liveError),
+            teamRunId: teamRuntime.teamRunId,
+            messageId: message.messageId,
+          })
+        }
       }
 
       return JSON.stringify(result)

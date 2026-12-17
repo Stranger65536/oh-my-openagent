@@ -1,12 +1,19 @@
 import { describe, expect, onTestFinished, test } from "bun:test"
 import { randomUUID } from "node:crypto"
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import type { Plugin } from "@opencode/plugin"
+import type { SessionContext } from "@opencode/plugin/promise/session"
 import { CallID, type ToolContext } from "@opencode/plugin/promise/tool"
 import { z } from "zod"
 import { OhMyOpenCodeConfigSchema, type OhMyOpenCodeConfig, type TeamModeConfig } from "../config"
+import {
+  createTeamApproveShutdownTool,
+  createTeamRejectShutdownTool,
+  createTeamShutdownRequestTool,
+} from "../features/team-mode/tools/lifecycle-shutdown-tools"
+import { createTeamSendMessageTool } from "../features/team-mode/tools/messaging"
 import { createTeamListTool, createTeamStatusTool } from "../features/team-mode/tools/query"
 import {
   createTeamTaskCreateTool,
@@ -14,9 +21,11 @@ import {
   createTeamTaskListTool,
   createTeamTaskUpdateTool,
 } from "../features/team-mode/tools/tasks"
+import { unsafeTestValue } from "../../../../test-support/unsafe-test-value"
 import { createMcpTestHost } from "./mcp-test-host"
 import { opencodeV2Server } from "./server-entry"
 import { createSessionHookTestHost } from "./session-hook-test-host"
+import { registerTeamInjectors } from "./team-injectors"
 import { registerTeamTools } from "./team-tools"
 import { createToolHookTestHost } from "./tool-hook-test-host"
 
@@ -28,6 +37,10 @@ const TEAM_TOOL_NAMES = [
   "team_task_get",
   "team_task_list",
   "team_task_update",
+  "team_send_message",
+  "team_shutdown_request",
+  "team_approve_shutdown",
+  "team_reject_shutdown",
 ] as const
 const PROJECT_TEAM_SPEC = {
   version: 1,
@@ -183,6 +196,69 @@ const originalIsolationEnv = {
   OCX_PROFILE: process.env.OCX_PROFILE,
 } as const
 
+function readInboxMessages(baseDir: string, teamRunId: string, memberName: string) {
+  const inboxDir = join(baseDir, "runtime", teamRunId, "inboxes", memberName)
+  if (!existsSync(inboxDir)) return { entries: [] as string[], messages: [] as Array<Record<string, unknown>> }
+  const entries = readdirSync(inboxDir)
+  const messages = entries
+    .filter((entry) => entry.endsWith(".json"))
+    .map((entry) => JSON.parse(readFileSync(join(inboxDir, entry), "utf8")) as Record<string, unknown>)
+  return { entries, messages }
+}
+
+function readRuntimeState(baseDir: string, teamRunId: string) {
+  return JSON.parse(readFileSync(join(baseDir, "runtime", teamRunId, "state.json"), "utf8")) as {
+    members: Array<Record<string, unknown>>
+    shutdownRequests: Array<Record<string, unknown>>
+  }
+}
+
+function writeMessagingTeamFixture(directory: string) {
+  const baseDir = join(directory, ".omo", "team-state")
+  const teamRunId = randomUUID()
+  writeJson(join(baseDir, "runtime", teamRunId, "state.json"), {
+    version: 1,
+    teamRunId,
+    teamName: "messaging-crew",
+    specSource: "user",
+    createdAt: 1_700_000_000_000,
+    status: "active",
+    leadSessionId: "lead-session",
+    members: [
+      {
+        name: "lead",
+        sessionId: "lead-session",
+        agentType: "leader",
+        status: "running",
+        pendingInjectedMessageIds: [],
+      },
+      {
+        name: "member-a",
+        sessionId: "member-a-session",
+        agentType: "general-purpose",
+        status: "running",
+        pendingInjectedMessageIds: [],
+      },
+      {
+        name: "member-b",
+        sessionId: "member-b-session",
+        agentType: "general-purpose",
+        status: "running",
+        pendingInjectedMessageIds: [],
+      },
+    ],
+    shutdownRequests: [],
+    bounds: {
+      maxMembers: 8,
+      maxParallelMembers: 4,
+      maxMessagesPerRun: 10000,
+      maxWallClockMinutes: 120,
+      maxMemberTurns: 500,
+    },
+  })
+  return { baseDir, teamRunId }
+}
+
 function isolateHome(directory: string): () => void {
   const home = join(directory, "home")
   mkdirSync(home, { recursive: true })
@@ -236,7 +312,7 @@ function serverHost(directory: string, options: { preview?: boolean; workspaceID
 }
 
 describe("OpenCode 2 preview team task and query tools", () => {
-  test("registers the six V1 team query/task schemas only while team_mode is enabled", async () => {
+  test("registers the ten V1 team tool schemas only while team_mode is enabled", async () => {
     //#given
     const directory = tempDirectory("omo-v2-team-schema-")
     const host = createToolHookTestHost()
@@ -263,6 +339,10 @@ describe("OpenCode 2 preview team task and query tools", () => {
       ["team_task_get", createTeamTaskGetTool(teamConfig, undefined)],
       ["team_task_list", createTeamTaskListTool(teamConfig, undefined)],
       ["team_task_update", createTeamTaskUpdateTool(teamConfig, undefined)],
+      ["team_send_message", createTeamSendMessageTool(teamConfig, undefined)],
+      ["team_shutdown_request", createTeamShutdownRequestTool(teamConfig, undefined)],
+      ["team_approve_shutdown", createTeamApproveShutdownTool(teamConfig, undefined)],
+      ["team_reject_shutdown", createTeamRejectShutdownTool(teamConfig, undefined)],
     ] as const
 
     //#then
@@ -275,7 +355,7 @@ describe("OpenCode 2 preview team task and query tools", () => {
       expect(preview.options?.codemode).toBe(false)
       expect(z.toJSONSchema(preview.input as z.ZodType)).toEqual(z.toJSONSchema(z.object(definition.args)))
     }
-    for (const deferredName of ["team_create", "team_delete", "team_send_message", "team_shutdown_request"]) {
+    for (const deferredName of ["team_create", "team_delete"]) {
       expect(host.snapshot().has(deferredName)).toBe(false)
     }
     await cleanup?.()
@@ -300,7 +380,16 @@ describe("OpenCode 2 preview team task and query tools", () => {
 
     //#then
     expect(snapshotToolNames(host)).toEqual(
-      ["team_status", "team_task_create", "team_task_get", "team_task_list"].sort(),
+      [
+        "team_status",
+        "team_task_create",
+        "team_task_get",
+        "team_task_list",
+        "team_send_message",
+        "team_shutdown_request",
+        "team_approve_shutdown",
+        "team_reject_shutdown",
+      ].sort(),
     )
     await cleanup?.()
     expect(snapshotToolNames(host)).toEqual([])
@@ -683,6 +772,263 @@ describe("OpenCode 2 preview team task and query tools", () => {
 
     //#then
     expect(created.task.subject).toBe("Explicitly unguarded task")
+    const sent = JSON.parse(
+      await run(
+        host,
+        "team_send_message",
+        { teamRunId: fixture.teamRunId, to: "lead", body: "Unguarded message" },
+        "unknown-session",
+      ),
+    )
+    expect(sent.deliveredTo).toEqual(["lead"])
+    expect(readInboxMessages(fixture.baseDir, fixture.teamRunId, "lead").messages).toEqual([
+      expect.objectContaining({ from: "unknown", to: "lead", body: "Unguarded message" }),
+    ])
+    const unguardedShutdown = await rejectionMessage(() =>
+      run(host, "team_shutdown_request", { teamRunId: fixture.teamRunId, targetMemberName: "lead" }, "unknown-session"),
+    )
+    expect(unguardedShutdown).toBe("team_shutdown_request is lead-only")
+  })
+})
+
+describe("OpenCode 2 preview team messaging and shutdown tools", () => {
+  test("sends mailbox messages without a client and the team mailbox injector delivers them on the next turn", async () => {
+    //#given
+    const directory = tempDirectory("omo-v2-team-message-send-")
+    const fixture = writeMessagingTeamFixture(directory)
+    const config = enabledConfig(fixture.baseDir)
+    const { host } = await setupTeamTools({ directory, config })
+
+    //#when
+    const sent = JSON.parse(
+      await run(host, "team_send_message", {
+        teamRunId: fixture.teamRunId,
+        to: "member-a",
+        body: "hello member-a",
+        summary: "greeting",
+      }),
+    ) as { messageId: string; deliveredTo: string[] }
+    const broadcast = JSON.parse(
+      await run(host, "team_send_message", { teamRunId: fixture.teamRunId, to: "*", body: "hello all" }),
+    ) as { messageId: string; deliveredTo: string[] }
+    const memberDenied = await rejectionMessage(() =>
+      run(host, "team_send_message", { teamRunId: fixture.teamRunId, to: "*", body: "nope" }, "member-a-session"),
+    )
+
+    //#then
+    expect(sent.messageId).toEqual(expect.any(String))
+    expect(sent.deliveredTo).toEqual(["member-a"])
+    const memberInbox = readInboxMessages(fixture.baseDir, fixture.teamRunId, "member-a")
+    expect(memberInbox.entries).toEqual([`${sent.messageId}.json`, `${broadcast.messageId}.json`].sort())
+    expect(memberInbox.messages.find((message) => message.messageId === sent.messageId)).toEqual({
+      version: 1,
+      messageId: sent.messageId,
+      from: "lead",
+      to: "member-a",
+      body: "hello member-a",
+      kind: "message",
+      timestamp: expect.any(Number),
+      summary: "greeting",
+    })
+    expect(broadcast.deliveredTo).toEqual(["member-a", "member-b"])
+    expect(readInboxMessages(fixture.baseDir, fixture.teamRunId, "member-b").messages).toEqual([
+      expect.objectContaining({ from: "lead", to: "*", body: "hello all", kind: "message" }),
+    ])
+    expect(memberDenied).toBe("broadcast requires lead role")
+
+    //#when: the batch-4 mailbox injector runs on the member's next turn
+    const hooks = createSessionHookTestHost()
+    const cleanupInjectors = await registerTeamInjectors(
+      {
+        location: { directory },
+        session: hooks.session,
+        event: {
+          async *subscribe() {
+            yield* []
+          },
+        },
+      } as unknown as Pick<Plugin.Context, "location" | "session" | "event">,
+      config,
+    )
+    onTestFinished(() => cleanupInjectors?.())
+    const event = unsafeTestValue<SessionContext>({
+      sessionID: "member-a-session",
+      agent: "build",
+      model: { providerID: "openai", id: "gpt-5.4" },
+      system: [],
+      messages: [{ role: "user", content: [{ type: "text", text: "next turn" }] }],
+      options: {},
+      tools: {},
+    })
+    await hooks.dispatch("context", event)
+
+    //#then
+    expect(event.messages).toHaveLength(2)
+    const injected = event.messages[0]
+    const injectedText =
+      injected && injected.role === "user"
+        ? injected.content.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n")
+        : ""
+    expect(injectedText).toContain('<peer_message from="lead"')
+    expect(injectedText).toContain("hello member-a")
+    expect(injectedText).toContain("hello all")
+    const afterInjection = readRuntimeState(fixture.baseDir, fixture.teamRunId)
+    expect(afterInjection.members.find((member) => member.name === "member-a")).toMatchObject({
+      lastInjectedTurnMarker: "member-a-session#1",
+      pendingInjectedMessageIds: [sent.messageId, broadcast.messageId],
+    })
+  })
+
+  test("gates messaging and shutdown tools for non-participants and preserves V1 shutdown JSON and error shapes", async () => {
+    //#given
+    const directory = tempDirectory("omo-v2-team-shutdown-")
+    const fixture = writeMessagingTeamFixture(directory)
+    const config = enabledConfig(fixture.baseDir)
+    const teamConfig = teamConfigOf(config)
+    const { host } = await setupTeamTools({ directory, config })
+
+    //#when: non-participants and non-target members are denied
+    const deniedSend = await rejectionMessage(() =>
+      run(
+        host,
+        "team_send_message",
+        { teamRunId: fixture.teamRunId, to: "member-a", body: "intruder" },
+        "unknown-session",
+      ),
+    )
+    const deniedRequest = await rejectionMessage(() =>
+      run(
+        host,
+        "team_shutdown_request",
+        { teamRunId: fixture.teamRunId, targetMemberName: "member-a" },
+        "unknown-session",
+      ),
+    )
+    const memberRequest = await rejectionMessage(() =>
+      run(
+        host,
+        "team_shutdown_request",
+        { teamRunId: fixture.teamRunId, targetMemberName: "member-a" },
+        "member-a-session",
+      ),
+    )
+    const deniedApprove = await rejectionMessage(() =>
+      run(host, "team_approve_shutdown", { teamRunId: fixture.teamRunId, memberName: "member-a" }, "member-b-session"),
+    )
+    const deniedReject = await rejectionMessage(() =>
+      run(
+        host,
+        "team_reject_shutdown",
+        { teamRunId: fixture.teamRunId, memberName: "member-a", reason: "no" },
+        "member-b-session",
+      ),
+    )
+    const missingRequest = await rejectionMessage(() =>
+      run(host, "team_approve_shutdown", { teamRunId: fixture.teamRunId, memberName: "member-a" }, "lead-session"),
+    )
+    const v1DeniedRequest = await rejectionMessage(() =>
+      createTeamShutdownRequestTool(teamConfig, undefined).execute(
+        { teamRunId: fixture.teamRunId, targetMemberName: "member-a" },
+        legacyContext(directory, "unknown-session"),
+      ),
+    )
+    const v1DeniedApprove = await rejectionMessage(() =>
+      createTeamApproveShutdownTool(teamConfig, undefined).execute(
+        { teamRunId: fixture.teamRunId, memberName: "member-a" },
+        legacyContext(directory, "member-b-session"),
+      ),
+    )
+
+    //#then
+    expect(deniedSend).toBe(`team-mode tool team_send_message denied: not a participant of team ${fixture.teamRunId}`)
+    expect(deniedRequest).toBe("team_shutdown_request is lead-only")
+    expect(memberRequest).toBe("team_shutdown_request is lead-only")
+    expect(deniedApprove).toBe("team_approve_shutdown: caller must be target member or team lead")
+    expect(deniedReject).toBe("team_reject_shutdown: caller must be target member or team lead")
+    expect(missingRequest).toBe("shutdown request missing for 'member-a'")
+    expect(deniedRequest).toBe(v1DeniedRequest)
+    expect(deniedApprove).toBe(v1DeniedApprove)
+    expect(readInboxMessages(fixture.baseDir, fixture.teamRunId, "member-a").entries).toEqual([])
+    expect(readRuntimeState(fixture.baseDir, fixture.teamRunId).shutdownRequests).toEqual([])
+
+    //#when: request then lead approve
+    const requested = JSON.parse(
+      await run(host, "team_shutdown_request", { teamRunId: fixture.teamRunId, targetMemberName: "member-a" }),
+    )
+
+    //#then
+    expect(requested).toEqual({
+      teamRunId: fixture.teamRunId,
+      targetMemberName: "member-a",
+      requesterName: "lead",
+      status: "shutdown_requested",
+    })
+    expect(readInboxMessages(fixture.baseDir, fixture.teamRunId, "member-a").messages).toEqual([
+      expect.objectContaining({ from: "lead", to: "member-a", kind: "shutdown_request", body: "" }),
+    ])
+    expect(readRuntimeState(fixture.baseDir, fixture.teamRunId).shutdownRequests).toEqual([
+      { memberId: "member-a", requesterName: "lead", requestedAt: expect.any(Number) },
+    ])
+
+    //#when
+    const approved = JSON.parse(
+      await run(
+        host,
+        "team_approve_shutdown",
+        { teamRunId: fixture.teamRunId, memberName: "member-a" },
+        "lead-session",
+      ),
+    )
+
+    //#then
+    expect(approved).toEqual({
+      teamRunId: fixture.teamRunId,
+      memberName: "member-a",
+      approverName: "lead",
+      status: "shutdown_approved",
+    })
+    const afterApprove = readRuntimeState(fixture.baseDir, fixture.teamRunId)
+    expect(afterApprove.members.find((member) => member.name === "member-a")).toMatchObject({
+      status: "shutdown_approved",
+    })
+    expect(afterApprove.shutdownRequests[0]).toMatchObject({ approvedAt: expect.any(Number) })
+    expect(readInboxMessages(fixture.baseDir, fixture.teamRunId, "lead").messages).toEqual([
+      expect.objectContaining({ from: "lead", to: "lead", kind: "shutdown_approved", body: "member-a" }),
+    ])
+
+    //#when: request then target member reject
+    await run(host, "team_shutdown_request", { teamRunId: fixture.teamRunId, targetMemberName: "member-b" })
+    const rejected = JSON.parse(
+      await run(
+        host,
+        "team_reject_shutdown",
+        { teamRunId: fixture.teamRunId, memberName: "member-b", reason: "still working" },
+        "member-b-session",
+      ),
+    )
+
+    //#then
+    expect(rejected).toEqual({
+      teamRunId: fixture.teamRunId,
+      memberName: "member-b",
+      rejectedBy: "member-b",
+      reason: "still working",
+      status: "shutdown_rejected",
+    })
+    const afterReject = readRuntimeState(fixture.baseDir, fixture.teamRunId)
+    expect(afterReject.shutdownRequests.at(-1)).toMatchObject({
+      memberId: "member-b",
+      rejectedReason: "still working",
+      rejectedAt: expect.any(Number),
+    })
+    expect(readInboxMessages(fixture.baseDir, fixture.teamRunId, "lead").messages).toContainEqual(
+      expect.objectContaining({
+        from: "member-b",
+        to: "lead",
+        kind: "shutdown_rejected",
+        body: "still working",
+      }),
+    )
   })
 })
 
@@ -754,7 +1100,16 @@ describe("OpenCode 2 preview team tool server wiring", () => {
     try {
       //#when / then
       expect(teamToolNames(tools)).toEqual(
-        ["team_list", "team_task_create", "team_task_list", "team_task_update"].sort(),
+        [
+          "team_list",
+          "team_task_create",
+          "team_task_list",
+          "team_task_update",
+          "team_send_message",
+          "team_shutdown_request",
+          "team_approve_shutdown",
+          "team_reject_shutdown",
+        ].sort(),
       )
     } finally {
       await cleanup?.()
@@ -803,6 +1158,49 @@ describe("OpenCode 2 preview team tool server wiring", () => {
       )
       expect(created.taskId).toBe("1")
       expect(existsSync(join(fixture.baseDir, "runtime", fixture.teamRunId, "tasks", "1.json"))).toBe(true)
+    } finally {
+      await cleanup?.()
+    }
+    expect(snapshotToolNames(tools)).toEqual([])
+    expect(tools.registeredTransforms()).toBe(0)
+  })
+
+  test("registers messaging and shutdown tools through the server entry and removes them on cleanup", async () => {
+    //#given
+    const directory = tempDirectory("omo-v2-team-server-messaging-")
+    const fixture = writeMessagingTeamFixture(directory)
+    writeProjectConfig(directory, {
+      team_mode: { enabled: true, base_dir: fixture.baseDir },
+    })
+    const restoreHome = isolateHome(directory)
+    onTestFinished(restoreHome)
+    const { context, tools } = serverHost(directory)
+
+    //#when
+    const cleanup = await opencodeV2Server.setup(context)
+    try {
+      //#then
+      expect(teamToolNames(tools)).toEqual([...TEAM_TOOL_NAMES].sort())
+      const sent = JSON.parse(
+        await run(tools, "team_send_message", {
+          teamRunId: fixture.teamRunId,
+          to: "member-a",
+          body: "Server message",
+        }),
+      ) as { messageId: string; deliveredTo: string[] }
+      expect(sent.deliveredTo).toEqual(["member-a"])
+      expect(readInboxMessages(fixture.baseDir, fixture.teamRunId, "member-a").entries).toEqual([
+        `${sent.messageId}.json`,
+      ])
+      const denied = await rejectionMessage(() =>
+        run(
+          tools,
+          "team_shutdown_request",
+          { teamRunId: fixture.teamRunId, targetMemberName: "member-a" },
+          "unknown-session",
+        ),
+      )
+      expect(denied).toBe("team_shutdown_request is lead-only")
     } finally {
       await cleanup?.()
     }

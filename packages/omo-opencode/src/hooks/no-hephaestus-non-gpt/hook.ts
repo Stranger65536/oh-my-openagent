@@ -3,23 +3,16 @@ import { isGptModel } from "../../agents/types"
 import { getSessionAgent } from "../../features/claude-code-session-state"
 import { log } from "../../shared"
 import { getAgentConfigKey } from "../../shared/agent-display-names"
+import {
+  HEPHAESTUS_NON_GPT_TOAST_MESSAGE,
+  HEPHAESTUS_NON_GPT_TOAST_TITLE,
+  HephaestusRequiresGptError,
+} from "../../shared/model-family-eligibility"
 
-const TOAST_TITLE = "NEVER Use Hephaestus with Non-GPT"
-const TOAST_MESSAGE = [
-  "Hephaestus is designed exclusively for GPT models.",
-  "Hephaestus is trash without GPT.",
-  "For Claude/Kimi/GLM models, always use Sisyphus.",
-].join("\n")
+const TOAST_TITLE = HEPHAESTUS_NON_GPT_TOAST_TITLE
+const TOAST_MESSAGE = HEPHAESTUS_NON_GPT_TOAST_MESSAGE
 type NoHephaestusNonGptHookOptions = {
   allowNonGptModel?: boolean
-}
-
-class HephaestusRequiresGptError extends Error {
-  override readonly name = "HephaestusRequiresGptError"
-
-  constructor(modelID: string) {
-    super(`Hephaestus requires a GPT-family model (got ${modelID}). Use Sisyphus for non-GPT models.`)
-  }
 }
 
 function showToast(ctx: PluginInput, sessionID: string, variant: "error" | "warning"): void {

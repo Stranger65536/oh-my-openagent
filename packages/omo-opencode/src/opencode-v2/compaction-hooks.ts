@@ -4,6 +4,7 @@ import { STOP_CONTINUATION_PATTERN } from "../hooks/keyword-detector/constants"
 import { isCompactionAgent } from "../shared/compaction-marker"
 import { errorType } from "../shared/error-type"
 import { log } from "../shared/logger"
+import { rememberLatest } from "../shared/remember-latest"
 import { createSystemDirective, SystemDirectiveTypes } from "../shared/system-directive"
 import { appendNativeTodoContext } from "./compaction-todos"
 
@@ -29,11 +30,7 @@ type PendingContinuation = { readonly startEventID: string }
 type Registration = { dispose(): Promise<void> | void }
 
 function remember<Key, Value>(map: Map<Key, Value>, key: Key, value: Value) {
-  map.delete(key)
-  map.set(key, value)
-  if (map.size <= maxTrackedSessions) return
-  const oldest = map.keys().next().value
-  if (oldest !== undefined) map.delete(oldest)
+  rememberLatest(map, key, value, maxTrackedSessions)
 }
 
 export async function registerCompactionHooks(
