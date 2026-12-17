@@ -1,17 +1,18 @@
-import { isPlainRecord } from "@oh-my-opencode/utils/record-type-guard"
 import type { Plugin } from "@opencode/plugin"
 import type { SessionContext } from "@opencode/plugin/promise/session"
 import type { OhMyOpenCodeConfig } from "../config"
 import { errorType } from "../shared/error-type"
 import { log } from "../shared/logger"
 import { rememberBounded } from "./continuation-guards"
+import { buildBtwSideContext, hasInjectedBtwBoundary, injectBtwSideContext } from "./side-parent-context-btw"
 import {
   buildBoundedSideParentContext,
   createInjectedSideParentContextMessage,
   hasInjectedParentContext,
   type StoredContextMessage,
 } from "./side-parent-context-render"
-import { isSessionID, isUsableSideParent, sameLocation, sideParentID } from "./tui-side-session"
+import { resolveSideParentTarget } from "./side-parent-context-target"
+import { isSessionID } from "./tui-side-session"
 
 export {
   SIDE_PARENT_CONTEXT_BOUNDARY_SENTINEL,
@@ -20,56 +21,7 @@ export {
   SIDE_PARENT_CONTEXT_OPEN_TAG,
 } from "./side-parent-context-render"
 
-type SessionInfo = Awaited<ReturnType<Plugin.Context["session"]["get"]>>
 const MAX_TRACKED_DELETED_SESSIONS = 256
-
-function finiteTimestamp(value: unknown): number | undefined {
-  return typeof value === "number" && Number.isFinite(value) ? value : undefined
-}
-
-// Public session API locations only type `directory`, while host records may still carry a workspace id.
-function locationWorkspaceID(location: unknown): string | undefined {
-  if (!isPlainRecord(location)) return undefined
-  const value = location["workspaceID"]
-  return typeof value === "string" ? value : undefined
-}
-
-async function resolveSideTarget(
-  ctx: Pick<Plugin.Context, "session">,
-  sessionID: string,
-  isActive: (sessionID: string) => boolean,
-): Promise<{ readonly parentID: string; readonly boundaryTime: number } | undefined> {
-  if (!isSessionID(sessionID) || !isActive(sessionID)) return undefined
-  let side: SessionInfo
-  try {
-    side = await ctx.session.get({ sessionID })
-  } catch {
-    return undefined
-  }
-  if (!isActive(sessionID)) return undefined
-  if (!side || side.id !== sessionID || !isSessionID(side.id)) return undefined
-  if (side.parentID !== undefined || side.fork !== undefined || side.time?.archived !== undefined) return undefined
-  const parentID = sideParentID(side)
-  if (!parentID || !isActive(parentID)) return undefined
-  const boundaryTime = finiteTimestamp(side.time?.created)
-  if (boundaryTime === undefined) return undefined
-
-  let parent: SessionInfo
-  try {
-    parent = await ctx.session.get({ sessionID: parentID })
-  } catch {
-    return undefined
-  }
-  if (!isActive(parentID)) return undefined
-  if (!parent || !isUsableSideParent(parent, parentID) || parent.time?.archived !== undefined) return undefined
-  if (parent.id !== parentID) return undefined
-  const parentCreated = finiteTimestamp(parent.time?.created)
-  if (parentCreated === undefined || parentCreated > boundaryTime) return undefined
-  if (!sameLocation(parent, side) || locationWorkspaceID(parent.location) !== locationWorkspaceID(side.location)) {
-    return undefined
-  }
-  return { parentID, boundaryTime }
-}
 
 export async function registerSideParentContext(
   ctx: Pick<Plugin.Context, "location" | "session" | "event">,
@@ -120,9 +72,10 @@ export async function registerSideParentContext(
     if (event.messages.length === 0) return
     if (!event.messages.some((message) => message.role === "user")) return
     if (hasInjectedParentContext(event.messages)) return
+    if (hasInjectedBtwBoundary(event.messages)) return
 
     try {
-      const target = await resolveSideTarget(ctx, sessionID, isActive)
+      const target = await resolveSideParentTarget(ctx, sessionID, isActive)
       if (!target || !isActive(sessionID) || !isActive(target.parentID)) return
       let stored: StoredContextMessage[]
       try {
@@ -139,6 +92,12 @@ export async function registerSideParentContext(
       }
       if (!isActive(sessionID) || !isActive(target.parentID)) return
       if (!Array.isArray(stored)) return
+      if (target.kind === "v1") {
+        const context = buildBtwSideContext(stored, target.boundaryMessageID)
+        if (!context) return
+        injectBtwSideContext(event.messages, context.messages)
+        return
+      }
       const background = buildBoundedSideParentContext(stored, target.boundaryTime)
       if (!background) return
       const insertIndex = event.messages.findIndex((message) => message.role === "user")

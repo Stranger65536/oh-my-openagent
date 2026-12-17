@@ -170,6 +170,85 @@ describe("OpenCode 2 native todo reader", () => {
     expect(invalidSessionFailures).toEqual(["invalid-session"])
   })
 
+  test("#given no completed todowrite and a snapshot #when extracting #then fallback restores while active context and malformed state take precedence", () => {
+    const failures: string[] = []
+    const snapshot = {
+      todos: [{ content: "Restored task", status: "pending" as const, priority: "high" }],
+      messageID: "msg_origin",
+    }
+    const compaction = [{ id: "msg_compact", type: "compaction", status: "completed", summary: "No todo history" }]
+    expect(extractNativeTodos(compaction, undefined, (stage) => { failures.push(stage) }, snapshot)).toEqual([
+      { content: "Restored task", status: "pending", priority: "high" },
+    ])
+    expect(failures).toEqual([])
+
+    const active = [todoMessage("msg_new", [{ content: "Active task", status: "in_progress" }])]
+    expect(extractNativeTodos(active, undefined, (stage) => { failures.push(stage) }, snapshot)).toEqual([
+      { content: "Active task", status: "in_progress" },
+    ])
+    expect(failures).toEqual([])
+
+    const malformedStages: string[] = []
+    const malformed = [
+      { id: "msg_bad", type: "assistant", content: [{ type: "tool", name: "todowrite", state: { status: "completed", input: { todos: "nope" } } }] },
+    ]
+    expect(extractNativeTodos(malformed, undefined, (stage) => { malformedStages.push(stage) }, snapshot)).toBeUndefined()
+    expect(malformedStages).toEqual(["invalid-todos"])
+
+    expect(extractNativeTodos(compaction, undefined, (stage) => { failures.push(stage) }, { ...snapshot, todos: [] })).toEqual([])
+    expect(failures).toEqual([])
+  })
+
+  test("#given a fallback snapshot and a staged revert boundary #when extracting #then only snapshots anchored before the boundary restore", () => {
+    const snapshot = {
+      todos: [{ content: "Snapshot task", status: "pending" as const }],
+      messageID: "msg_origin",
+    }
+    const visible = [
+      { id: "msg_origin", type: "user", text: "origin" },
+      { id: "msg_revert", type: "user", text: "reverted" },
+    ]
+    const failures: string[] = []
+    expect(extractNativeTodos(visible, "msg_revert", (stage) => { failures.push(stage) }, snapshot)).toEqual([
+      { content: "Snapshot task", status: "pending" },
+    ])
+    expect(failures).toEqual([])
+
+    const revertedMessages = [
+      { id: "msg_revert", type: "user", text: "reverted" },
+      { id: "msg_origin", type: "user", text: "origin" },
+    ]
+    expect(extractNativeTodos(revertedMessages, "msg_revert", (stage) => { failures.push(stage) }, snapshot)).toBeUndefined()
+    expect(failures).toEqual([])
+
+    const missingBoundaryStages: string[] = []
+    expect(extractNativeTodos(
+      [{ id: "msg_origin", type: "user", text: "origin" }],
+      "msg_missing",
+      (stage) => { missingBoundaryStages.push(stage) },
+      snapshot,
+    )).toBeUndefined()
+    expect(missingBoundaryStages).toEqual(["revert-boundary"])
+
+    const missingOriginStages: string[] = []
+    expect(extractNativeTodos(
+      [{ id: "msg_revert", type: "user", text: "reverted" }],
+      "msg_revert",
+      (stage) => { missingOriginStages.push(stage) },
+      snapshot,
+    )).toBeUndefined()
+    expect(missingOriginStages).toEqual(["revert-boundary"])
+
+    const missingAnchorStages: string[] = []
+    expect(extractNativeTodos(
+      visible,
+      "msg_revert",
+      (stage) => { missingAnchorStages.push(stage) },
+      { todos: snapshot.todos },
+    )).toBeUndefined()
+    expect(missingAnchorStages).toEqual(["revert-boundary"])
+  })
+
   test("#given many or long todos #when formatting lines #then item and character caps report omitted counts", () => {
     const many = Array.from({ length: 55 }, (_, index) => ({ content: `todo-${index}`, status: "pending" as const }))
     const manyLines = formatTodoLines(many, { includePriority: true })

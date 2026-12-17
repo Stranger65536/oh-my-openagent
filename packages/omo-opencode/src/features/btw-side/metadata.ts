@@ -42,3 +42,14 @@ export function getBtwSideMetadata(
 ): BtwSideMetadata | undefined {
   return parseBtwSideMetadata(session?.metadata?.[BTW_SIDE_METADATA_KEY])
 }
+
+export function hasBtwSideMetadataKey(
+  session:
+    | {
+        metadata?: Record<string, unknown>
+      }
+    | undefined,
+): boolean {
+  const metadata = session?.metadata
+  return metadata !== undefined && Object.prototype.hasOwnProperty.call(metadata, BTW_SIDE_METADATA_KEY)
+}

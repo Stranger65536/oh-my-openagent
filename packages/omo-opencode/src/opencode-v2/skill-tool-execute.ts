@@ -1,12 +1,15 @@
+import { dirname } from "node:path"
 import type { Plugin } from "@opencode/plugin"
 import type { Result, ToolContext } from "@opencode/plugin/promise/tool"
 import {
   loadAuthorizedSkill,
   resolveSkillDescriptor,
 } from "@oh-my-opencode/skills-loader-core/opencode-skill-loader/skill-descriptor-resolver"
+import { matchCommandByName } from "@oh-my-opencode/skills-loader-core/skill/skill-matcher"
 import type { OhMyOpenCodeConfig } from "../config"
 import { buildSkillPreviewCatalog } from "./skill-descriptor-catalog"
 import { loadPreviewSkillBody } from "./skill-tool-body"
+import { discoverSkillToolCommands, executeSkillToolCommand } from "./skill-tool-commands"
 import { activeSkillNames } from "./skill-tool-description"
 
 export type SkillToolExecuteDeps = {
@@ -21,13 +24,13 @@ function indeterminateError(originalName: string): Error {
   )
 }
 
-function notFoundError(names: readonly string[], originalName: string, requestedName: string): Error {
+function notFoundError(availableNames: readonly string[], originalName: string, requestedName: string): Error {
   const normalized = requestedName.toLowerCase()
-  const partial = names.filter((name) => name.toLowerCase().includes(normalized))
+  const partial = availableNames.filter((name) => name.toLowerCase().includes(normalized))
   if (partial.length > 0) {
     return new Error(`Skill or command "${originalName}" not found. Did you mean: ${partial.join(", ")}?`)
   }
-  return new Error(`Skill or command "${originalName}" not found. Available: ${names.join(", ") || "none"}`)
+  return new Error(`Skill or command "${originalName}" not found. Available: ${availableNames.join(", ") || "none"}`)
 }
 
 async function assertSkillPermission(
@@ -57,7 +60,15 @@ export async function executeOmoSkill(
   const initial = resolveSkillDescriptor(initialCatalog.snapshot, requestedName)
   if (initial.kind === "indeterminate") throw indeterminateError(args.name)
   if (initial.kind !== "selected") {
-    throw notFoundError(activeSkillNames(initialCatalog), args.name, requestedName)
+    const commands = discoverSkillToolCommands(deps.directory, deps.config)
+    const matchedCommand = matchCommandByName(commands, requestedName)
+    if (matchedCommand) {
+      const content = await executeSkillToolCommand(matchedCommand, args.user_message)
+      const directory = matchedCommand.path ? dirname(matchedCommand.path) : deps.directory
+      return { content, output: { directory, content } }
+    }
+    const available = [...activeSkillNames(initialCatalog), ...commands.map((command) => `/${command.name}`)]
+    throw notFoundError(available, args.name, requestedName)
   }
   const selected = initial.descriptor
   let baseDir: string | undefined
@@ -88,5 +99,7 @@ export async function executeOmoSkill(
   if (loaded.kind === "stale") {
     throw new Error(`Skill "${args.name}" changed during authorization; no skill body was read.`)
   }
-  throw notFoundError(activeSkillNames(initialCatalog), args.name, requestedName)
+  const commands = discoverSkillToolCommands(deps.directory, deps.config)
+  const available = [...activeSkillNames(initialCatalog), ...commands.map((command) => `/${command.name}`)]
+  throw notFoundError(available, args.name, requestedName)
 }

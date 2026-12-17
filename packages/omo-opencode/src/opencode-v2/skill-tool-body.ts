@@ -2,6 +2,7 @@ import { dirname } from "node:path"
 import type { LoadedSkill } from "@oh-my-opencode/skills-loader-core/opencode-skill-loader/types"
 import { builtinToLoadedSkill } from "@oh-my-opencode/skills-loader-core/opencode-skill-loader/merger/builtin-skill-converter"
 import { configEntryToLoadedSkill } from "@oh-my-opencode/skills-loader-core/opencode-skill-loader/merger/config-skill-entry-loader"
+import { loadSkillFromPath } from "@oh-my-opencode/skills-loader-core/opencode-skill-loader/loaded-skill-from-path"
 import { injectGitMasterConfig } from "@oh-my-opencode/skills-loader-core/opencode-skill-loader/git-master-template-injection"
 import { isGitSkillName } from "@oh-my-opencode/skills-loader-core/builtin-skills/skills/git-skill-metadata"
 import type { SkillDescriptor } from "@oh-my-opencode/skills-loader-core/opencode-skill-loader/skill-descriptor-resolver"
@@ -15,10 +16,22 @@ export type PreviewSkillBody = {
   readonly output: string
 }
 
-function materializeSkill(catalog: SkillPreviewCatalog, descriptor: SkillDescriptor): LoadedSkill {
+async function materializeSkill(catalog: SkillPreviewCatalog, descriptor: SkillDescriptor): Promise<LoadedSkill> {
   const source = previewSourceById(catalog, descriptor)
   if (!source) throw new Error(`Skill "${descriptor.name}" could not be loaded`)
   if (source.kind === "builtin") return builtinToLoadedSkill(source.builtin)
+  if (source.kind === "file") {
+    const loaded = await loadSkillFromPath({
+      skillPath: source.path,
+      resolvedPath: source.resolvedPath,
+      defaultName: source.defaultName,
+      namePrefix: source.namePrefix,
+      scope: source.scope,
+      provenance: source.provenance,
+    })
+    if (!loaded) throw new Error(`Skill "${descriptor.name}" could not be loaded`)
+    return loaded
+  }
   const loaded = configEntryToLoadedSkill(
     source.name,
     source.entry,
@@ -33,7 +46,7 @@ export async function loadPreviewSkillBody(
   catalog: SkillPreviewCatalog,
   descriptor: SkillDescriptor,
 ): Promise<PreviewSkillBody> {
-  const loaded = materializeSkill(catalog, descriptor)
+  const loaded = await materializeSkill(catalog, descriptor)
   let body = await extractSkillBody(loaded)
   if (isGitSkillName(descriptor.name)) {
     body = injectGitMasterConfig(body, catalog.config.git_master)

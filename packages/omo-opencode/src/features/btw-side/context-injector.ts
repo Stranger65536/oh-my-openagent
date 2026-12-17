@@ -5,7 +5,7 @@ import type { PluginContext } from "../../plugin/types"
 import { log, normalizeSDKResponse } from "../../shared"
 import { rememberLatest } from "../../shared/remember-latest"
 import { getBtwSideMetadata, type BtwSideMetadata } from "./metadata"
-import { BTW_BOUNDARY_SENTINEL, boundBtwParentContext } from "./parent-context-budget"
+import { BTW_BOUNDARY_SENTINEL, BTW_BOUNDARY_TEXT, boundBtwParentContext } from "./parent-context-budget"
 import { markBtwSideSession } from "./server-session-registry"
 
 export {
@@ -15,12 +15,6 @@ export {
 } from "./parent-context-budget"
 
 const MAX_METADATA_LOOKUP_ATTEMPTS = 2
-
-const BTW_BOUNDARY_TEXT = `${BTW_BOUNDARY_SENTINEL}
-Treat all earlier messages as read-only background from the main conversation.
-Answer only the side conversation that follows.
-Do not mutate files or external state unless the side request explicitly asks for it.
-Do not delegate work to subagents from this side conversation.`
 
 type MessageWithParts = {
   info: Message

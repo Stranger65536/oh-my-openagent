@@ -10,8 +10,9 @@ import { createMonitorList } from "../tools/monitor/monitor-list"
 import { createMonitorOutput } from "../tools/monitor/monitor-output"
 import { createMonitorStart, executeMonitorStart } from "../tools/monitor/monitor-start"
 import { createMonitorStop } from "../tools/monitor/monitor-stop"
-import { createMonitorOutputInjector } from "./monitor-output-injector"
+import { createMonitorOutputInjector, type MonitorInjectorFlushOptions } from "./monitor-output-injector"
 import { registerMonitorStatusInjector } from "./monitor-status-injector"
+import { createMonitorSessionActivity, registerMonitorIdleFlush } from "./monitor-session-activity"
 import { createLegacyToolContext, toPreviewResult } from "./preview-tool"
 
 const MONITOR_TOOL_NAMES = ["monitor_start", "monitor_stop", "monitor_list", "monitor_output"] as const
@@ -38,10 +39,7 @@ const monitorStopInput = z.object({
 })
 
 const monitorListInput = z.object({
-  include_exited: z
-    .boolean()
-    .optional()
-    .describe("Include exited, stopped, and failed monitors. Defaults to false."),
+  include_exited: z.boolean().optional().describe("Include exited, stopped, and failed monitors. Defaults to false."),
 })
 
 const monitorOutputInput = z.object({
@@ -92,8 +90,24 @@ export async function registerMonitorTools(
   const childSessions = new Set<string>()
   const unresolvedSessions = new Set<string>()
   const deletedSessions = new Set<string>()
-  const activeInjectors = new Map<string, { sessionID: string; close(): void }>()
+  const activity = createMonitorSessionActivity(ctx)
+  const activeInjectors = new Map<
+    string,
+    { sessionID: string; close(): void; flush(options?: MonitorInjectorFlushOptions): Promise<void> }
+  >()
+  const clockNow = () => deps?.scheduler?.now() ?? Date.now()
   let active = true
+
+  const flushSessionInjectors = async (sessionID: string, options: MonitorInjectorFlushOptions = {}) => {
+    for (const [monitorId, entry] of [...activeInjectors.entries()]) {
+      if (entry.sessionID !== sessionID) continue
+      try {
+        await entry.flush(options)
+      } catch (error) {
+        log("[opencode-v2] monitor session flush failed", { sessionID, monitorId, error: String(error) })
+      }
+    }
+  }
 
   const closeInjector = (monitorId: string) => {
     const entry = activeInjectors.get(monitorId)
@@ -132,12 +146,19 @@ export async function registerMonitorTools(
       isBackgroundSession: (sessionId) =>
         !active || deletedSessions.has(sessionId) || childSessions.has(sessionId) || unresolvedSessions.has(sessionId),
       createInjector: (record, scheduleFlush) => {
-        const injector = createMonitorOutputInjector(ctx, record, scheduleFlush, () => {
-          activeInjectors.delete(record.id)
-        })
+        const injector = createMonitorOutputInjector(
+          ctx,
+          record,
+          scheduleFlush,
+          () => {
+            activeInjectors.delete(record.id)
+          },
+          { now: clockNow, isSessionActive: (sessionID) => activity.isActive(sessionID) },
+        )
         activeInjectors.set(record.id, {
           sessionID: record.parentSessionId,
           close: () => injector.close(),
+          flush: (options) => injector.flushMonitor(record.id, options),
         })
         return injector
       },
@@ -147,14 +168,21 @@ export async function registerMonitorTools(
   const stop = new AbortController()
   const observe = async () => {
     for await (const event of ctx.event.subscribe({
-      types: ["session.created", "session.deleted", "session.idle"],
+      types: [
+        "session.created",
+        "session.deleted",
+        "session.idle",
+        "session.execution.started",
+        "session.execution.succeeded",
+        "session.execution.failed",
+        "session.execution.interrupted",
+      ],
       signal: stop.signal,
     })) {
       if (stop.signal.aborted) return
       if (
         event.location &&
-        (event.location.directory !== ctx.location.directory ||
-          event.location.workspaceID !== ctx.location.workspaceID)
+        (event.location.directory !== ctx.location.directory || event.location.workspaceID !== ctx.location.workspaceID)
       ) {
         continue
       }
@@ -165,6 +193,7 @@ export async function registerMonitorTools(
       if (event.type === "session.deleted") {
         const sessionID = event.data.sessionID
         deletedSessions.add(sessionID)
+        activity.markDeleted(sessionID)
         childSessions.delete(sessionID)
         unresolvedSessions.delete(sessionID)
         closeSessionInjectors(sessionID)
@@ -173,8 +202,24 @@ export async function registerMonitorTools(
         })
         continue
       }
+      if (event.type === "session.execution.started") {
+        activity.markStarted(event.data.sessionID)
+        continue
+      }
+      if (
+        event.type === "session.execution.succeeded" ||
+        event.type === "session.execution.failed" ||
+        event.type === "session.execution.interrupted"
+      ) {
+        const sessionID = event.data.sessionID
+        activity.markEnded(sessionID)
+        manager.handleEvent({ type: "session.idle", sessionId: sessionID })
+        continue
+      }
       if (event.type === "session.idle") {
-        manager.handleEvent({ type: "session.idle", sessionId: event.data.sessionID })
+        const sessionID = event.data.sessionID
+        activity.markEnded(sessionID)
+        manager.handleEvent({ type: "session.idle", sessionId: sessionID })
       }
     }
   }
@@ -200,8 +245,7 @@ export async function registerMonitorTools(
         const unavailable = () => ({
           content: `[ERROR] monitor_start failed for label: ${args.label ?? "(manager-assigned label)"}`,
         })
-        const unavailableNow = () =>
-          !active || context.signal.aborted || deletedSessions.has(context.sessionID)
+        const unavailableNow = () => !active || context.signal.aborted || deletedSessions.has(context.sessionID)
         if (unavailableNow()) return unavailable()
         await refreshSessionIdentity(context.sessionID)
         if (unavailableNow()) return unavailable()
@@ -238,7 +282,9 @@ export async function registerMonitorTools(
       options: { codemode: false },
       async execute(input, context) {
         const args = monitorStopInput.parse(input)
-        const result = toPreviewResult(await legacyStop.execute(args, monitorLegacyContext(ctx.location.directory, context)))
+        const result = toPreviewResult(
+          await legacyStop.execute(args, monitorLegacyContext(ctx.location.directory, context)),
+        )
         const existing = manager.get(args.monitor_id)
         const entry = activeInjectors.get(args.monitor_id)
         if (!existing || existing.parentSessionId === context.sessionID) {
@@ -271,6 +317,7 @@ export async function registerMonitorTools(
 
   let registration: { dispose(): Promise<void> } | undefined
   let statusCleanup: Plugin.Cleanup | undefined
+  let idleHookCleanup: { dispose(): Promise<void> } | undefined
   const closeAllInjectors = () => {
     for (const entry of activeInjectors.values()) entry.close()
     activeInjectors.clear()
@@ -281,6 +328,7 @@ export async function registerMonitorTools(
     const results = await Promise.allSettled([
       watching,
       statusCleanup ? Promise.resolve().then(() => statusCleanup?.()) : undefined,
+      idleHookCleanup ? Promise.resolve().then(() => idleHookCleanup?.dispose()) : undefined,
       Promise.resolve().then(() => registration?.dispose()),
       manager.shutdown(),
     ])
@@ -295,6 +343,11 @@ export async function registerMonitorTools(
 
   try {
     statusCleanup = await registerMonitorStatusInjector(ctx, config, manager)
+    idleHookCleanup = await registerMonitorIdleFlush(
+      ctx,
+      (sessionID) => flushSessionInjectors(sessionID, { allowActive: true }),
+      (sessionID) => deletedSessions.has(sessionID) || activity.isDeleted(sessionID),
+    )
     registration = await ctx.tool.transform((editor: ToolEditor) => {
       for (const name of enabledNames) {
         editor.add(tools[name])

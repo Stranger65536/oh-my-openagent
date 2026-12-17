@@ -75,7 +75,7 @@ export interface PostToolUseInput {
   transcript_path?: string
   cwd: string
   permission_mode?: PermissionMode
-  hook_event_name: "PostToolUse"
+  hook_event_name: "PostToolUse" | "PostToolUseFailure"
   tool_name: string
   tool_input: Record<string, unknown>
   tool_response: {
@@ -83,6 +83,7 @@ export interface PostToolUseInput {
     output?: string
     [key: string]: unknown
   }
+  error?: string
   tool_use_id?: string
   hook_source?: HookSource
 }

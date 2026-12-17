@@ -53,6 +53,7 @@ const EXPECTED_REMAINING_SORTED = [
   "monitor_start",
   "monitor_stop",
   "team_approve_shutdown",
+  "team_delete",
   "team_list",
   "team_reject_shutdown",
   "team_send_message",
@@ -169,12 +170,12 @@ describe("OpenCode 2 preview max_tools trimming policy", () => {
     const tools = [...NATIVE_TOOL_NAMES, ...OMO_V2_PLUGIN_TOOL_NAMES].map((name) => ({ id: name, name }))
 
     const cap17Removed = selectToolIdsToRemove(tools, 17)
-    expect(cap17Removed).toEqual([...EXPECTED_REMOVED_LOW_PRIORITY])
+    expect(cap17Removed).toEqual([...EXPECTED_REMOVED_LOW_PRIORITY, "create_goal"])
 
     const cap10Removed = selectToolIdsToRemove(tools, 10)
-    expect(cap10Removed).toEqual([...EXPECTED_REMOVED_LOW_PRIORITY, ...EXPECTED_REMAINING_SORTED.slice(0, 7)])
+    expect(cap10Removed).toEqual([...EXPECTED_REMOVED_LOW_PRIORITY, ...EXPECTED_REMAINING_SORTED.slice(0, 8)])
     expect(new Set([...OMO_V2_PLUGIN_TOOL_NAMES].filter((name) => !cap10Removed.includes(name)))).toEqual(
-      new Set(EXPECTED_REMAINING_SORTED.slice(7)),
+      new Set(EXPECTED_REMAINING_SORTED.slice(8)),
     )
   })
 
@@ -252,16 +253,19 @@ describe("OpenCode 2 preview max_tools trimming registration", () => {
     expect(first.get("look_at")).toBeUndefined()
     expect(first.get("create_goal")).toBeUndefined()
     expect(first.get("team_approve_shutdown")).toBeUndefined()
-    for (const name of EXPECTED_REMAINING_SORTED.slice(7)) expect(first.has(name)).toBe(true)
+    for (const name of EXPECTED_REMAINING_SORTED.slice(8)) expect(first.has(name)).toBe(true)
     for (const name of NATIVE_TOOL_NAMES) expect(first.has(name)).toBe(true)
-    expect(pluginNamesFrom(host)).toEqual([...EXPECTED_REMAINING_SORTED.slice(7)])
+    expect(pluginNamesFrom(host)).toEqual([...EXPECTED_REMAINING_SORTED.slice(8)])
     expect([...second.keys()].sort()).toEqual([...first.keys()].sort())
   })
 
   test("#given max_tools at or above the plugin count #when registered #then all tools remain", async () => {
     const host = createToolHookTestHost(NATIVE_TOOL_NAMES.map(fakeTool))
     await registerTools(host, [...OMO_V2_PLUGIN_TOOL_NAMES])
-    const cleanup = await registerMaxToolsTrimming(toolContext(host), config({ max_tools: 27 }))
+    const cleanup = await registerMaxToolsTrimming(
+      toolContext(host),
+      config({ max_tools: OMO_V2_PLUGIN_TOOL_NAMES.size }),
+    )
     onTestFinished(() => cleanup?.())
 
     expect(pluginNamesFrom(host)).toEqual([...OMO_V2_PLUGIN_TOOL_NAMES].sort())
@@ -280,8 +284,8 @@ describe("OpenCode 2 preview max_tools trimming registration", () => {
     expect(names).toHaveLength(10)
     for (const name of disabled) expect(host.snapshot().has(name)).toBe(false)
     expect(names).toEqual([
-      "monitor_stop",
       "team_approve_shutdown",
+      "team_delete",
       "team_list",
       "team_reject_shutdown",
       "team_send_message",

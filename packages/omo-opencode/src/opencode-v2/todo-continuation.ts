@@ -19,6 +19,7 @@ import {
   visibleMessagesBeforeRevert,
   type NativeTodo,
 } from "./native-todos"
+import { visibleNativeTodoSnapshot } from "./native-todo-snapshots"
 import { ULW_EXECUTE_TEMPLATE_MARKER } from "./ulw-execute-prompt"
 
 const MAX_TRACKED_SESSIONS = 256
@@ -139,7 +140,8 @@ export async function registerTodoContinuation(
     }
     if (!active || deletedSessions.has(sessionID)) return
 
-    const visibleMessages = visibleMessagesBeforeRevert(messages, revertBoundaryFrom(session))
+    const revertBoundary = revertBoundaryFrom(session)
+    const visibleMessages = visibleMessagesBeforeRevert(messages, revertBoundary)
     if (visibleMessages === undefined) {
       logSkip(sessionID, "todo-read-failed", { stage: "revert-boundary" })
       return
@@ -163,10 +165,16 @@ export async function registerTodoContinuation(
     }
 
     let failed = false
-    const todos = extractNativeTodos(visibleMessages, undefined, (stage, type) => {
-      failed = true
-      logSkip(sessionID, "todo-read-failed", { stage, errorType: type })
-    })
+    const fallback = await visibleNativeTodoSnapshot(ctx.session, sessionID, visibleMessages, revertBoundary)
+    const todos = extractNativeTodos(
+      visibleMessages,
+      undefined,
+      (stage, type) => {
+        failed = true
+        logSkip(sessionID, "todo-read-failed", { stage, errorType: type })
+      },
+      fallback,
+    )
     if (!active || deletedSessions.has(sessionID) || stoppedSessions.has(sessionID)) return
     if (failed) return
     if (!todos || todos.length === 0) {

@@ -3,7 +3,9 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { Agent, Model, type Plugin } from "@opencode/plugin"
+import { CallID, type ToolHooks } from "@opencode/plugin/promise/tool"
 import type { SessionCompaction, SessionIdle, SessionPrompt } from "@opencode/plugin/promise/session"
+import { unsafeTestValue } from "../../../../test-support/unsafe-test-value"
 import { COMPACTION_CONTEXT_PROMPT } from "../hooks/compaction-context-injector/compaction-context-prompt"
 import { _flushForTesting, _resetLoggerForTesting, _setLoggerForTesting } from "../shared/logger"
 import { createMcpTestHost } from "./mcp-test-host"
@@ -60,6 +62,7 @@ function fixture(
     if (options.contextError) throw options.contextError
     return (options.transcript ?? []) as Stored[]
   })
+  const tools = createToolHookTestHost()
   const queue: FixtureEvent[] = []
   let waiting: (() => void) | undefined
   let processed: (() => void) | undefined
@@ -108,7 +111,7 @@ function fixture(
         throw new Error("Unexpected plugin compaction admission")
       },
     },
-    tool: createToolHookTestHost().tool,
+    tool: tools.tool,
     mcp: createMcpTestHost().mcp,
     agent: {
       async transform() {
@@ -172,6 +175,7 @@ function fixture(
   return {
     context,
     hooks,
+    tools,
     syntheticCalls,
     switchAgentCalls,
     switchModelCalls,
@@ -481,6 +485,87 @@ test("preserves the latest completed native todo list in compaction guidance", a
     expect(contextCalls.every((sessionID) => sessionID === sessionA)).toBe(true)
     expect(getCalls).toEqual([sessionA])
     expect(syntheticCalls).toEqual([])
+  } finally {
+    await dispose?.()
+  }
+})
+
+function todoAfterEvent(
+  sessionID: typeof sessionA,
+  todos: unknown[],
+  messageID = "msg_todo_event",
+): ToolHooks["execute.after"] {
+  return unsafeTestValue<ToolHooks["execute.after"]>({
+    tool: "todowrite",
+    input: { todos },
+    codemode: false,
+    agent: Agent.ID.make("build"),
+    sessionID,
+    messageID,
+    id: CallID.make("call_todo_event"),
+    status: "completed",
+    result: {
+      output: { todos },
+      content: [{ type: "text", text: "Todos updated" }],
+      metadata: { todos, truncated: false },
+    },
+  })
+}
+
+test("preserves stored todo snapshot in compaction guidance after todo history is compacted away", async () => {
+  const transcript = [
+    {
+      id: "msg_compaction",
+      type: "compaction",
+      status: "completed",
+      summary: "Summary without todo history",
+      time: { created: 1 },
+    },
+  ]
+  const { context, hooks, tools } = fixture({}, true, [], { transcript, sessionInfo: { id: sessionA } })
+  const dispose = await opencodeV2Server.setup(context)
+  try {
+    await tools.dispatch(
+      "execute.after",
+      todoAfterEvent(
+        sessionA,
+        [
+          { content: "Snapshot active todo", status: "in_progress", priority: "high" },
+          { content: "Snapshot done todo", status: "completed" },
+        ],
+        "msg_origin",
+      ),
+    )
+    const compaction = draft()
+    await hooks.dispatch("compaction", compaction)
+    const guidance = compaction.system
+      .filter(({ text }) => text.startsWith(marker))
+      .map(({ text }) => text)
+      .join("\n")
+    expect(guidance).toContain("- [in_progress] (priority: high) Snapshot active todo")
+    expect(guidance).toContain("- [completed] Snapshot done todo")
+  } finally {
+    await dispose?.()
+  }
+})
+
+test("prefers post-compaction active todowrite over stored snapshot in compaction guidance", async () => {
+  const transcript = [assistantMessage("msg_new", [todoPart([{ content: "New active todo", status: "pending" }])])]
+  const { context, hooks, tools } = fixture({}, true, [], { transcript, sessionInfo: { id: sessionA } })
+  const dispose = await opencodeV2Server.setup(context)
+  try {
+    await tools.dispatch(
+      "execute.after",
+      todoAfterEvent(sessionA, [{ content: "Stale snapshot todo", status: "pending" }], "msg_stale"),
+    )
+    const compaction = draft()
+    await hooks.dispatch("compaction", compaction)
+    const guidance = compaction.system
+      .filter(({ text }) => text.startsWith(marker))
+      .map(({ text }) => text)
+      .join("\n")
+    expect(guidance).toContain("- [pending] New active todo")
+    expect(guidance).not.toContain("Stale snapshot todo")
   } finally {
     await dispose?.()
   }

@@ -3,11 +3,17 @@ import { z } from "zod"
 
 import type { TeamModeConfig } from "../../../config/schema/team-mode"
 import type { OpencodeClient } from "../../../tools/delegate-task/types"
-import type { BackgroundManager } from "../../background-agent/manager"
 import type { TmuxSessionManager } from "../../tmux-subagent/manager"
+import type { DeleteTeamBackgroundManager } from "../team-runtime/delete-team"
 import { approveShutdown, deleteTeam, rejectShutdown, requestShutdownOfMember } from "../team-runtime/shutdown"
 import { listActiveTeams, loadRuntimeState } from "@oh-my-opencode/team-core/team-state-store/store"
-import { resolveParticipant, type TeamLifecycleToolContext, type TeamRuntimeStoreDeps } from "./lifecycle-participant"
+import type { RuntimeState } from "@oh-my-opencode/team-core/types"
+import {
+  resolveParticipant,
+  type TeamLifecycleToolContext,
+  type TeamParticipant,
+  type TeamRuntimeStoreDeps,
+} from "./lifecycle-participant"
 
 const TeamDeleteArgsSchema = z.object({ teamRunId: z.string().min(1), force: z.boolean().optional() })
 const TeamShutdownRequestArgsSchema = z.object({ teamRunId: z.string().min(1), targetMemberName: z.string().min(1) })
@@ -34,10 +40,23 @@ const defaultTeamShutdownToolDeps: TeamShutdownToolDeps = {
   rejectShutdown,
 }
 
+export function assertTeamDeleteAllowed(
+  runtimeState: RuntimeState,
+  participant: TeamParticipant | undefined,
+  force: boolean | undefined,
+): void {
+  const isOrphanedForceDelete = force === true && runtimeState.status === "orphaned"
+  const isStuckDeletingForceDelete = force === true && runtimeState.status === "deleting"
+  const isForceBypass = (isStuckDeletingForceDelete || isOrphanedForceDelete) && participant !== undefined
+  if (!isForceBypass && participant?.role !== "lead") {
+    throw new Error("team_delete is lead-only")
+  }
+}
+
 export function createTeamDeleteTool(
   config: TeamModeConfig,
-  client: OpencodeClient,
-  backgroundManager: BackgroundManager,
+  client: OpencodeClient | undefined,
+  backgroundManager: DeleteTeamBackgroundManager | undefined,
   tmuxMgr?: TmuxSessionManager,
   deps: TeamShutdownToolDeps = defaultTeamShutdownToolDeps,
 ): ToolDefinition {
@@ -56,12 +75,7 @@ export function createTeamDeleteTool(
         config,
         deps,
       )
-      const isOrphanedForceDelete = args.force === true && runtimeState.status === "orphaned"
-      const isStuckDeletingForceDelete = args.force === true && runtimeState.status === "deleting"
-      const isForceBypass = (isStuckDeletingForceDelete || isOrphanedForceDelete) && participant !== undefined
-      if (!isForceBypass && participant?.role !== "lead") {
-        throw new Error("team_delete is lead-only")
-      }
+      assertTeamDeleteAllowed(runtimeState, participant, args.force)
       return JSON.stringify({
         teamRunId: args.teamRunId,
         teamName: runtimeState.teamName,

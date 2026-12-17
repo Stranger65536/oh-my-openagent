@@ -3,6 +3,7 @@ import type { SessionContext } from "@opencode/plugin/promise/session"
 import type { OhMyOpenCodeConfig } from "../config"
 import { buildSkillPreviewCatalog } from "./skill-descriptor-catalog"
 import { buildSkillToolDescription } from "./skill-tool-description"
+import { discoverSkillToolCommands } from "./skill-tool-commands"
 import { executeOmoSkill } from "./skill-tool-execute"
 import {
   NATIVE_SKILL_INPUT_SCHEMA,
@@ -77,7 +78,10 @@ export async function registerSkillTool(
     const contextRegistration = await ctx.session.hook("context", (event) => {
       if (!active || !event.tools[SKILL_TOOL_NAME]) return
       const description = isOmoSkillAgent(String(event.agent))
-        ? buildSkillToolDescription(buildSkillPreviewCatalog(directory, config))
+        ? buildSkillToolDescription(
+            buildSkillPreviewCatalog(directory, config),
+            discoverSkillToolCommands(directory, config),
+          )
         : ""
       applyModelSchema(event, description)
     })

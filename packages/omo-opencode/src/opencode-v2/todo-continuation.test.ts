@@ -4,6 +4,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { Plugin } from "@opencode/plugin"
 import { Agent, Model } from "@opencode/plugin"
+import { CallID, Error as ToolError, type ToolHooks } from "@opencode/plugin/promise/tool"
 import type { SessionIdle, SessionPrompt } from "@opencode/plugin/promise/session"
 import { unsafeTestValue } from "../../../../test-support/unsafe-test-value"
 import { CONTINUATION_PROMPT } from "../hooks/todo-continuation-enforcer/constants"
@@ -21,6 +22,7 @@ type SyntheticInput = Parameters<Plugin.Context["session"]["synthetic"]>[0]
 const defaultConfig = { "[opencode]": {} }
 const sessionA = "ses_a" as SessionPrompt["sessionID"]
 const sessionB = "ses_b" as SessionPrompt["sessionID"]
+const sessionC = "ses_c" as SessionPrompt["sessionID"]
 
 type EmittedEvent = {
   id?: string
@@ -154,6 +156,52 @@ function todoAssistant(
 
 function todoTurn(todos: unknown[]): Stored[] {
   return [userMessage("Ship it", 1), todoAssistant("msg_a1", todos), completedAssistant()]
+}
+
+let toolEventSequence = 0
+
+function todoToolEvent(
+  sessionID: SessionPrompt["sessionID"],
+  todos: unknown[],
+  options: { messageID?: string; status?: "completed" | "error"; input?: unknown } = {},
+): ToolHooks["execute.after"] {
+  const base = {
+    tool: "todowrite",
+    input: options.input ?? { todos },
+    codemode: false,
+    agent: Agent.ID.make("build"),
+    sessionID,
+    messageID: (options.messageID ?? "msg_todo_event") as ToolHooks["execute.after"]["messageID"],
+    id: CallID.make(`call_todo_event_${++toolEventSequence}`),
+  }
+  if (options.status === "error") {
+    return unsafeTestValue<ToolHooks["execute.after"]>({
+      ...base,
+      status: "error",
+      error: new ToolError({ message: "Invalid arguments for tool todowrite" }),
+    })
+  }
+  return unsafeTestValue<ToolHooks["execute.after"]>({
+    ...base,
+    status: "completed",
+    result: {
+      output: { todos },
+      content: [{ type: "text", text: "Todos updated" }],
+      metadata: { todos, truncated: false },
+    },
+  })
+}
+
+function compactionContext(): Stored[] {
+  return [
+    unsafeTestValue<Stored>({
+      id: "msg_compaction",
+      type: "compaction",
+      status: "completed",
+      summary: "Summary without todo history",
+      time: { created: 5, completed: 6 },
+    }),
+  ]
 }
 
 function fixture(
@@ -877,6 +925,113 @@ describe("OpenCode 2 preview native todo continuation", () => {
     host.setSyntheticError(undefined)
     await host.dispatchIdle(sessionA)
     expect(host.syntheticCalls).toHaveLength(2)
+  })
+
+  test("#given a stored todo snapshot after compaction #when idle fires #then continuation restores it while active context and surviving snapshots take precedence", async () => {
+    const host = await mounted()
+    onTestFinished(() => host.cleanup())
+
+    await host.tools.dispatch(
+      "execute.after",
+      todoToolEvent(
+        sessionA,
+        [
+          { content: "Restored pending task", status: "pending" },
+          { content: "Restored active task", status: "in_progress" },
+        ],
+        { messageID: "msg_origin" },
+      ),
+    )
+    host.stored.set(sessionA, compactionContext())
+    await host.dispatchIdle(sessionA)
+    expect(host.syntheticCalls).toHaveLength(1)
+    expect(host.syntheticCalls[0]?.text).toContain("[Status: 0/2 completed, 2 remaining]")
+    expect(host.syntheticCalls[0]?.text).toContain("- [pending] Restored pending task")
+    expect(host.syntheticCalls[0]?.text).toContain("- [in_progress] Restored active task")
+
+    await host.tools.dispatch(
+      "execute.after",
+      todoToolEvent(sessionB, [{ content: "Stale snapshot task", status: "pending" }], { messageID: "msg_stale" }),
+    )
+    host.stored.set(sessionB, todoTurn([{ content: "Active done task", status: "completed" }]))
+    await host.dispatchIdle(sessionB)
+    expect(host.syntheticCalls).toHaveLength(1)
+
+    const activeHost = await mounted()
+    onTestFinished(() => activeHost.cleanup())
+    await activeHost.tools.dispatch(
+      "execute.after",
+      todoToolEvent(sessionA, [{ content: "Stale snapshot task", status: "pending" }], { messageID: "msg_stale" }),
+    )
+    activeHost.stored.set(sessionA, todoTurn([{ content: "Fresh active pending task", status: "pending" }]))
+    await activeHost.dispatchIdle(sessionA)
+    expect(activeHost.syntheticCalls).toHaveLength(1)
+    expect(activeHost.syntheticCalls[0]?.text).toContain("- [pending] Fresh active pending task")
+    expect(activeHost.syntheticCalls[0]?.text).not.toContain("Stale snapshot task")
+    await activeHost.cleanup()
+
+    await host.tools.dispatch(
+      "execute.after",
+      todoToolEvent(sessionC, [{ content: "Surviving snapshot task", status: "pending" }], {
+        messageID: "msg_survive",
+      }),
+    )
+    await host.tools.dispatch(
+      "execute.after",
+      todoToolEvent(sessionC, [{ content: "Error task", status: "completed" }], { status: "error" }),
+    )
+    await host.tools.dispatch("execute.after", todoToolEvent(sessionC, [], { input: { todos: "not-an-array" } }))
+    host.stored.set(sessionC, compactionContext())
+    await host.dispatchIdle(sessionC)
+    expect(host.syntheticCalls).toHaveLength(2)
+    expect(host.syntheticCalls[1]?.text).toContain("- [pending] Surviving snapshot task")
+  })
+
+  test("#given a restored snapshot #when stop-continuation is active or a staged revert reverted it #then no continuation is admitted", async () => {
+    const host = await mounted()
+    onTestFinished(() => host.cleanup())
+
+    await host.tools.dispatch(
+      "execute.after",
+      todoToolEvent(sessionA, [{ content: "Blocked restored task", status: "pending" }], { messageID: "msg_origin" }),
+    )
+    host.stored.set(sessionA, compactionContext())
+    await host.dispatchPrompt(sessionA, "/stop-continuation")
+    await host.dispatchIdle(sessionA)
+    expect(host.syntheticCalls).toHaveLength(0)
+
+    await host.tools.dispatch(
+      "execute.after",
+      todoToolEvent(sessionB, [{ content: "Reverted snapshot task", status: "pending" }], {
+        messageID: "msg_after_revert",
+      }),
+    )
+    host.stored.set(sessionB, [
+      userMessage("Start", 1),
+      userMessage("Reverted prompt", 2, "msg_revert"),
+      todoAssistant("msg_after_revert", [{ content: "After revert todo", status: "completed" }]),
+      completedAssistant(),
+    ])
+    host.setSession(sessionB, { revert: { messageID: "msg_revert" } })
+    await host.dispatchIdle(sessionB)
+    expect(host.syntheticCalls).toHaveLength(0)
+
+    await host.tools.dispatch(
+      "execute.after",
+      todoToolEvent(sessionC, [{ content: "Visible before revert snapshot", status: "pending" }], {
+        messageID: "msg_origin_before",
+      }),
+    )
+    host.stored.set(sessionC, [
+      userMessage("Start", 1),
+      completedAssistant({ id: "msg_origin_before" }),
+      userMessage("Reverted prompt", 2, "msg_revert"),
+      todoAssistant("msg_after", [{ content: "After revert", status: "completed" }]),
+    ])
+    host.setSession(sessionC, { revert: { messageID: "msg_revert" } })
+    await host.dispatchIdle(sessionC)
+    expect(host.syntheticCalls).toHaveLength(1)
+    expect(host.syntheticCalls[0]?.text).toContain("- [pending] Visible before revert snapshot")
   })
 
   test("#when the preview cleans up #then its idle, prompt and event registrations are disposed", async () => {

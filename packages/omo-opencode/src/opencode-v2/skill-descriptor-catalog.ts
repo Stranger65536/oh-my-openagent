@@ -14,11 +14,13 @@ import type {
 import type { OhMyOpenCodeConfig } from "../config"
 import type { SkillDefinition } from "../config/schema"
 import { getSystemMcpServerNames } from "../features/claude-code-mcp-loader"
-import { hasUnsupportedFileSkillSources } from "./skill-descriptor-unsupported-sources"
+import type { SkillFileSource } from "./skill-descriptor-file-scan"
+import { scanFileBackedSkillSources } from "./skill-descriptor-source-roots"
 
 export type SkillPreviewSource =
   | { readonly kind: "builtin"; readonly name: string; readonly builtin: BuiltinSkill }
   | { readonly kind: "config"; readonly name: string; readonly entry: SkillDefinition; readonly hasFrom: boolean }
+  | SkillFileSource
 
 export type SkillPreviewCatalog = {
   readonly directory: string
@@ -121,8 +123,10 @@ export function buildSkillPreviewCatalog(directory: string, config: OhMyOpenCode
     }
   })
   const configRows = buildConfigRows(directory, config, sources, overlays, ownerOverrides)
-  const complete = !hasUnsupportedFileSkillSources(directory, config)
-  const baseRows = [...builtinRows, ...configRows]
+  const scanned = scanFileBackedSkillSources(directory, config)
+  for (const [sourceId, source] of scanned.sources) sources.set(sourceId, source)
+  const complete = scanned.complete
+  const baseRows = [...builtinRows, ...configRows, ...scanned.rows]
   const snapshot: SkillDescriptorSnapshot = {
     location: directory,
     generation: JSON.stringify({
@@ -153,6 +157,7 @@ export function previewSourceById(
 
 export function previewSourceDescription(source: SkillPreviewSource): string {
   if (source.kind === "builtin") return `(opencode - Skill) ${source.builtin.description}`
+  if (source.kind === "file") return `(${source.scope} - Skill) ${source.description}`
   return `(config - Skill) ${source.entry.description ?? ""}`
 }
 

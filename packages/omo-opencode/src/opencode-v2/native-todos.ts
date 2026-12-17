@@ -1,126 +1,65 @@
-import { escapeForDisplay } from "@oh-my-opencode/utils/escape-for-display"
 import { isPlainRecord } from "@oh-my-opencode/utils/record-type-guard"
 import type { Plugin } from "@opencode/plugin"
 import { errorType } from "../shared/error-type"
+import { extractNativeTodos, revertBoundaryFrom, visibleMessagesBeforeRevert } from "./native-todo-extract"
+import {
+  MAX_TODO_BLOCK_CHARS,
+  MAX_TODO_ITEMS,
+  type NativeTodo,
+  type NativeTodoSnapshot,
+  type TodoReadFailure,
+} from "./native-todo-parse"
+import { readStoredNativeTodoSnapshot } from "./native-todo-snapshots"
 
-const MAX_TODO_ITEMS = 50
-const MAX_TODO_CHARS = 400
-const MAX_TODO_BLOCK_CHARS = 8000
-const PRIORITY_PATTERN = /^[a-z][a-z_-]{0,19}$/i
-
-export type NativeTodoStatus = "pending" | "in_progress" | "completed" | "cancelled"
-
-export type NativeTodo = {
-  readonly content: string
-  readonly status: NativeTodoStatus
-  readonly priority?: string
-}
-
-export type TodoReadFailure = (stage: string, errorType?: string) => void
+export { extractNativeTodos, revertBoundaryFrom, visibleMessagesBeforeRevert } from "./native-todo-extract"
+export type { NativeTodo, NativeTodoSnapshot, NativeTodoStatus, TodoReadFailure } from "./native-todo-parse"
 
 type TodoSession = Pick<Plugin.Context["session"], "context" | "get">
-type TodoScan = {
-  readonly found: boolean
-  readonly invalid: boolean
-  readonly todos?: unknown[]
-}
+type TodoScan = { readonly found: boolean; readonly invalid: boolean }
 
-function isTodoStatus(value: unknown): value is NativeTodoStatus {
-  return value === "pending" || value === "in_progress" || value === "completed" || value === "cancelled"
-}
-
-function isCompletedTodoPart(item: unknown): item is { readonly state: unknown } {
-  return (
-    isPlainRecord(item) &&
-    item.type === "tool" &&
-    item.name === "todowrite" &&
-    isPlainRecord(item.state) &&
-    item.state.status === "completed"
-  )
-}
-
-function scanForLatestTodos(messages: readonly unknown[], revertBoundary: string | undefined): TodoScan {
-  let skipping = revertBoundary !== undefined
+function scanForLatestTodos(messages: readonly unknown[]): TodoScan {
   for (let index = messages.length - 1; index >= 0; index--) {
     const message = messages[index]
-    if (skipping) {
-      if (isPlainRecord(message) && message.id === revertBoundary) skipping = false
-      continue
-    }
     if (!isPlainRecord(message) || message.type !== "assistant" || !Array.isArray(message.content)) continue
-    const part = message.content.findLast(isCompletedTodoPart)
-    if (part === undefined) continue
-    if (!isPlainRecord(part.state) || !isPlainRecord(part.state.input) || !Array.isArray(part.state.input.todos)) {
+    const part = message.content.findLast(
+      (item) =>
+        isPlainRecord(item) &&
+        item.type === "tool" &&
+        item.name === "todowrite" &&
+        isPlainRecord(item.state) &&
+        item.state.status === "completed",
+    )
+    if (!isPlainRecord(part) || !isPlainRecord(part.state)) continue
+    if (!isPlainRecord(part.state.input) || !Array.isArray(part.state.input.todos)) {
       return { found: true, invalid: true }
     }
-    return { found: true, invalid: false, todos: part.state.input.todos }
+    return { found: true, invalid: false }
   }
-  if (skipping) return { found: false, invalid: true }
   return { found: false, invalid: false }
 }
 
-function normalizeTodos(raw: readonly unknown[]): NativeTodo[] | undefined {
-  const normalized: NativeTodo[] = []
-  for (const item of raw) {
-    if (!isPlainRecord(item) || typeof item.content !== "string" || !isTodoStatus(item.status)) return undefined
-    const content = escapeForDisplay(item.content).replace(/\s+/g, " ").trim()
-    if (!content) return undefined
-    const priority =
-      typeof item.priority === "string" && PRIORITY_PATTERN.test(item.priority) ? item.priority : undefined
-    normalized.push({
-      content: content.length > MAX_TODO_CHARS ? `${content.slice(0, MAX_TODO_CHARS)}...` : content,
-      status: item.status,
-      ...(priority === undefined ? {} : { priority }),
-    })
-  }
-  return normalized
-}
-
-export function revertBoundaryFrom(session: unknown): string | undefined {
-  if (!isPlainRecord(session) || !isPlainRecord(session.revert) || typeof session.revert.messageID !== "string") {
-    return undefined
-  }
-  return session.revert.messageID
-}
-
-export function visibleMessagesBeforeRevert<T extends { readonly id: unknown }>(
-  messages: readonly T[],
-  revertBoundary: string | undefined,
-): readonly T[] | undefined {
-  if (revertBoundary === undefined) return messages
-  const boundaryIndex = messages.findIndex((message) => message.id === revertBoundary)
-  return boundaryIndex < 0 ? undefined : messages.slice(0, boundaryIndex)
-}
-
-export function extractNativeTodos(
+async function readNativeTodosWithInfo(
+  session: TodoSession,
+  sessionID: string,
+  requestOptions: { signal?: AbortSignal } | undefined,
   messages: readonly unknown[],
-  revertBoundary: string | undefined,
+  fallback: NativeTodoSnapshot | undefined,
   onFailure: TodoReadFailure,
-): NativeTodo[] | undefined {
-  const initial = scanForLatestTodos(messages, undefined)
-  if (!initial.found) {
-    if (initial.invalid) onFailure("invalid-transcript")
+): Promise<NativeTodo[] | undefined> {
+  let info: unknown
+  try {
+    info = await session.get({ sessionID }, requestOptions)
+  } catch (error) {
+    onFailure("session-read", errorType(error))
     return
   }
-  if (initial.invalid || !initial.todos) {
-    onFailure("invalid-todos")
+  if (!isPlainRecord(info)) {
+    onFailure("invalid-session")
     return
   }
-  const scan = revertBoundary === undefined ? initial : scanForLatestTodos(messages, revertBoundary)
-  if (!scan.found) {
-    if (scan.invalid) onFailure("revert-boundary")
-    return
-  }
-  if (scan.invalid || !scan.todos) {
-    onFailure("invalid-todos")
-    return
-  }
-  const todos = normalizeTodos(scan.todos)
-  if (!todos) {
-    onFailure("invalid-todos")
-    return
-  }
-  return todos
+  const revertBoundary =
+    isPlainRecord(info.revert) && typeof info.revert.messageID === "string" ? info.revert.messageID : undefined
+  return extractNativeTodos(messages, revertBoundary, onFailure, fallback)
 }
 
 export async function readNativeTodos(
@@ -141,29 +80,21 @@ export async function readNativeTodos(
     onFailure("invalid-transcript")
     return
   }
-  const initial = scanForLatestTodos(messages, undefined)
+  const initial = scanForLatestTodos(messages)
   if (!initial.found) {
-    if (initial.invalid) onFailure("invalid-transcript")
-    return
+    if (initial.invalid) {
+      onFailure("invalid-transcript")
+      return
+    }
+    const fallback = await readStoredNativeTodoSnapshot(session, sessionID)
+    if (fallback === undefined) return
+    return readNativeTodosWithInfo(session, sessionID, requestOptions, messages, fallback, onFailure)
   }
-  if (initial.invalid || !initial.todos) {
+  if (initial.invalid) {
     onFailure("invalid-todos")
     return
   }
-  let info: unknown
-  try {
-    info = await session.get({ sessionID }, requestOptions)
-  } catch (error) {
-    onFailure("session-read", errorType(error))
-    return
-  }
-  if (!isPlainRecord(info)) {
-    onFailure("invalid-session")
-    return
-  }
-  const revertBoundary =
-    isPlainRecord(info.revert) && typeof info.revert.messageID === "string" ? info.revert.messageID : undefined
-  return extractNativeTodos(messages, revertBoundary, onFailure)
+  return readNativeTodosWithInfo(session, sessionID, requestOptions, messages, undefined, onFailure)
 }
 
 export function formatTodoLines(

@@ -1,5 +1,6 @@
 import { formatCombinedDescription } from "../tools/skill/description-formatter"
 import type { SkillInfo } from "../tools/skill/types"
+import type { CommandInfo } from "../tools/slashcommand/types"
 import type { SkillDescriptor } from "@oh-my-opencode/skills-loader-core/opencode-skill-loader/skill-descriptor-resolver"
 import { resolveSkillDescriptor } from "@oh-my-opencode/skills-loader-core/opencode-skill-loader/skill-descriptor-resolver"
 import type { SkillPreviewCatalog } from "./skill-descriptor-catalog"
@@ -39,8 +40,19 @@ function skillInfo(catalog: SkillPreviewCatalog, descriptor: SkillDescriptor): S
     ? `(${descriptor.scope} - Skill) ${overlay.description}`
     : previewSourceDescription(source)
   const compatibility =
-    overlay?.compatibility ?? (source.kind === "builtin" ? source.builtin.compatibility : source.entry.compatibility)
-  const license = overlay?.license ?? (source.kind === "builtin" ? source.builtin.license : source.entry.license)
+    overlay?.compatibility ??
+    (source.kind === "builtin"
+      ? source.builtin.compatibility
+      : source.kind === "config"
+        ? source.entry.compatibility
+        : source.compatibility)
+  const license =
+    overlay?.license ??
+    (source.kind === "builtin"
+      ? source.builtin.license
+      : source.kind === "config"
+        ? source.entry.license
+        : source.license)
   return {
     name: descriptor.name,
     description,
@@ -50,12 +62,12 @@ function skillInfo(catalog: SkillPreviewCatalog, descriptor: SkillDescriptor): S
   }
 }
 
-export function buildSkillToolDescription(catalog: SkillPreviewCatalog): string {
+export function buildSkillToolDescription(catalog: SkillPreviewCatalog, commands: readonly CommandInfo[] = []): string {
   const infos = listActiveSkillDescriptors(catalog)
     .filter((descriptor) => descriptor.owner === undefined)
     .flatMap((descriptor) => {
       const info = skillInfo(catalog, descriptor)
       return info ? [info] : []
     })
-  return formatCombinedDescription(infos, [], { includeSkills: true })
+  return formatCombinedDescription(infos, [...commands], { includeSkills: true })
 }

@@ -10,6 +10,7 @@ import { z } from "zod"
 import { OhMyOpenCodeConfigSchema, type OhMyOpenCodeConfig, type TeamModeConfig } from "../config"
 import {
   createTeamApproveShutdownTool,
+  createTeamDeleteTool,
   createTeamRejectShutdownTool,
   createTeamShutdownRequestTool,
 } from "../features/team-mode/tools/lifecycle-shutdown-tools"
@@ -42,6 +43,7 @@ const TEAM_TOOL_NAMES = [
   "team_shutdown_request",
   "team_approve_shutdown",
   "team_reject_shutdown",
+  "team_delete",
 ] as const
 const PROJECT_TEAM_SPEC = {
   version: 1,
@@ -394,7 +396,7 @@ function serverHost(directory: string, options: { preview?: boolean; workspaceID
 }
 
 describe("OpenCode 2 preview team task and query tools", () => {
-  test("registers the ten V1 team tool schemas only while team_mode is enabled", async () => {
+  test("registers the eleven V1 team tool schemas only while team_mode is enabled", async () => {
     //#given
     const directory = tempDirectory("omo-v2-team-schema-")
     const host = createToolHookTestHost()
@@ -425,6 +427,7 @@ describe("OpenCode 2 preview team task and query tools", () => {
       ["team_shutdown_request", createTeamShutdownRequestTool(teamConfig, undefined)],
       ["team_approve_shutdown", createTeamApproveShutdownTool(teamConfig, undefined)],
       ["team_reject_shutdown", createTeamRejectShutdownTool(teamConfig, undefined)],
+      ["team_delete", createTeamDeleteTool(teamConfig, undefined, undefined)],
     ] as const
 
     //#then
@@ -437,9 +440,7 @@ describe("OpenCode 2 preview team task and query tools", () => {
       expect(preview.options?.codemode).toBe(false)
       expect(z.toJSONSchema(preview.input as z.ZodType)).toEqual(z.toJSONSchema(z.object(definition.args)))
     }
-    for (const deferredName of ["team_create", "team_delete"]) {
-      expect(host.snapshot().has(deferredName)).toBe(false)
-    }
+    expect(host.snapshot().has("team_create")).toBe(false)
     await cleanup?.()
     expect(snapshotToolNames(host)).toEqual([])
     expect(host.registeredTransforms()).toBe(0)
@@ -464,6 +465,7 @@ describe("OpenCode 2 preview team task and query tools", () => {
     expect(snapshotToolNames(host)).toEqual(
       [
         "team_status",
+        "team_delete",
         "team_task_create",
         "team_task_get",
         "team_task_list",
@@ -870,6 +872,10 @@ describe("OpenCode 2 preview team task and query tools", () => {
       run(host, "team_shutdown_request", { teamRunId: fixture.teamRunId, targetMemberName: "lead" }, "unknown-session"),
     )
     expect(unguardedShutdown).toBe("team_shutdown_request is lead-only")
+    const unguardedDelete = await rejectionMessage(() =>
+      run(host, "team_delete", { teamRunId: fixture.teamRunId }, "unknown-session"),
+    )
+    expect(unguardedDelete).toBe("team_delete is lead-only")
   })
 })
 
@@ -1403,6 +1409,7 @@ describe("OpenCode 2 preview team tool server wiring", () => {
       expect(teamToolNames(tools)).toEqual(
         [
           "team_list",
+          "team_delete",
           "team_task_create",
           "team_task_list",
           "team_task_update",

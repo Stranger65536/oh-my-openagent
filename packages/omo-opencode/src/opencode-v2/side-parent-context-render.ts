@@ -16,8 +16,8 @@ export const SIDE_PARENT_CONTEXT_BOUNDARY_SENTINEL = BTW_BOUNDARY_SENTINEL
 export const SIDE_PARENT_CONTEXT_OPEN_TAG = "<omo-v2-side-parent-context>"
 const SIDE_PARENT_CONTEXT_CLOSE_TAG = "</omo-v2-side-parent-context>"
 
-const MAX_RAW_PARENT_TEXT_CHARS = SIDE_PARENT_CONTEXT_MAX_BYTES * 2
-const TRUNCATION_MARKER = "[Earlier parent message content truncated]\n"
+export const MAX_RAW_PARENT_TEXT_CHARS = SIDE_PARENT_CONTEXT_MAX_BYTES * 2
+export const TRUNCATION_MARKER = "[Earlier parent message content truncated]\n"
 const encoder = new TextEncoder()
 
 const HEADER = `${SIDE_PARENT_CONTEXT_OPEN_TAG}
@@ -45,14 +45,14 @@ function messageCreatedAt(message: StoredContextMessage): number | undefined {
     : undefined
 }
 
-function sanitizeParentText(text: string): string {
+export function sanitizeParentText(text: string): string {
   return escapeForDisplay(text.replace(/\r\n?/g, "\n"), { keepLineFeeds: true })
     .replaceAll("&", "&amp;")
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;")
 }
 
-function messageRole(message: StoredContextMessage): string | undefined {
+export function messageRole(message: StoredContextMessage): string | undefined {
   switch (message.type) {
     case "user":
       return "user"
@@ -73,7 +73,7 @@ function messageRole(message: StoredContextMessage): string | undefined {
   }
 }
 
-function messageBody(message: StoredContextMessage): string {
+export function messageBody(message: StoredContextMessage): string {
   switch (message.type) {
     case "user":
     case "synthetic":

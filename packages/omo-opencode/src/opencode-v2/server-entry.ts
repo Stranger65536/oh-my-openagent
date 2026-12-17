@@ -1,11 +1,11 @@
 import * as Plugin from "@opencode/plugin/promise/plugin"
-
 import { log } from "../shared/logger"
 import { registerAgentUsageReminder } from "./agent-usage-reminder"
 import { registerAstGrepSgProvision } from "./ast-grep-sg-provision"
 import { registerAutoSlashCommand } from "./auto-slash-command"
 import { registerBashToolGuards } from "./bash-tool-guards"
 import { registerCategorySkillReminder } from "./category-skill-reminder"
+import { registerClaudeCodeHooks } from "./claude-code-hooks"
 import { registerCompactionHooks } from "./compaction-hooks"
 import { registerCommentChecker } from "./comment-checker"
 import { createContinuationStopState } from "./continuation-stop-state"
@@ -29,12 +29,14 @@ import { registerModelFallback } from "./model-fallback"
 import { registerModelFamilyGuards } from "./model-family-guards"
 import { registerModelSelection } from "./model-selection"
 import { registerMonitorTools } from "./monitor-tools"
+import { registerNativeTodoSnapshots } from "./native-todo-snapshots"
 import { registerNotepadWriteGuard } from "./notepad-write-guard"
 import { registerPlanFormatValidator } from "./plan-format-validator"
 import { registerPreemptiveCompaction } from "./preemptive-compaction"
 import { registerPrometheusMdOnlyGuard } from "./prometheus-md-only"
 import { registerQuestionLabelTruncator } from "./question-label-truncator"
 import { registerReadImageResizer } from "./read-image-resizer"
+import { pushCleanup } from "./register-cleanup"
 import { readRosterConfig, registerAgents } from "./register-agents"
 import { registerSearchCompatibility } from "./search-compatibility"
 import { registerSessionNotification } from "./session-notification-register"
@@ -54,7 +56,6 @@ import { registerToolOutputTruncation } from "./tool-output-truncation"
 import { registerUlwExecute } from "./ulw-execute"
 import { registerWebFetchRedirectGuard } from "./webfetch-redirect-guard"
 import { registerWriteExistingFileGuard } from "./write-existing-file-guard"
-
 export const opencodeV2Server = Plugin.define({
   id: "oh-my-openagent",
   setup: async (context) => {
@@ -119,8 +120,8 @@ export const opencodeV2Server = Plugin.define({
       if (cleanupPreemptiveCompaction) cleanups.push(cleanupPreemptiveCompaction)
       const cleanupContextWindowRecovery = await registerContextWindowRecovery(context, hookConfig)
       if (cleanupContextWindowRecovery) cleanups.push(cleanupContextWindowRecovery)
-      const cleanupContextInjection = await registerContextInjection(context, hookConfig)
-      if (cleanupContextInjection) cleanups.push(cleanupContextInjection)
+      pushCleanup(cleanups, await registerContextInjection(context, hookConfig))
+      pushCleanup(cleanups, await registerClaudeCodeHooks(context, hookConfig))
       const cleanupSideParentContext = await registerSideParentContext(context, hookConfig)
       if (cleanupSideParentContext) cleanups.push(cleanupSideParentContext)
       const cleanupMessageHistory = await registerMessageHistoryValidation(context, hookConfig)
@@ -153,6 +154,7 @@ export const opencodeV2Server = Plugin.define({
       if (cleanupTaskTools) cleanups.push(cleanupTaskTools)
       const cleanupTodoToolPolicy = await registerTodoToolPolicy(context, hookConfig)
       if (cleanupTodoToolPolicy) cleanups.push(cleanupTodoToolPolicy)
+      pushCleanup(cleanups, await registerNativeTodoSnapshots(context, hookConfig))
       const cleanupTeamTools = await registerTeamTools(context, hookConfig)
       if (cleanupTeamTools) cleanups.push(cleanupTeamTools)
       const cleanupSessionTools = await registerSessionTools(context, hookConfig)

@@ -1,7 +1,17 @@
 import type { Context, KeymapCommand } from "@opencode/plugin/tui/context"
 
-const SIDE_PARENT_KEY = "omoV2SideParentID"
+import {
+  BTW_SIDE_METADATA_KEY,
+  createBtwSideMetadata,
+  getBtwSideMetadata,
+  hasBtwSideMetadataKey,
+} from "../features/btw-side/metadata"
+import { readSideBoundaryMessageID } from "./tui-side-boundary"
+
+export const SIDE_PARENT_KEY = "omoV2SideParentID"
 type Session = NonNullable<ReturnType<Context["data"]["session"]["get"]>>
+type SessionCreateInput = NonNullable<Parameters<Context["client"]["session"]["create"]>[0]>
+type SessionCreateMetadata = NonNullable<SessionCreateInput["metadata"]>
 
 export function isSessionID(id: unknown): id is string {
   return typeof id === "string" && id.startsWith("ses")
@@ -12,18 +22,32 @@ export function sameLocation(left: Session, right: Session): boolean {
 }
 
 function sameAgentAndModel(left: Session, right: Session): boolean {
-  return left.agent === right.agent &&
+  return (
+    left.agent === right.agent &&
     left.model?.id === right.model?.id &&
     left.model?.providerID === right.model?.providerID &&
     left.model?.variant === right.model?.variant
+  )
 }
 
 export function sideParentID(session: Session | undefined): string | undefined {
-  const id: unknown = session?.metadata?.[SIDE_PARENT_KEY]
-  if (!session || session.parentID || !isSessionID(id) || id === session.id) {
-    return undefined
+  if (!session || session.parentID) return undefined
+  const metadata = session.metadata
+  const v2Present = metadata !== undefined && Object.prototype.hasOwnProperty.call(metadata, SIDE_PARENT_KEY)
+  let v2Parent: string | undefined
+  if (v2Present) {
+    const v2Value: unknown = metadata?.[SIDE_PARENT_KEY]
+    if (typeof v2Value !== "string" || !isSessionID(v2Value) || v2Value === session.id) return undefined
+    v2Parent = v2Value
   }
-  return id
+  if (hasBtwSideMetadataKey(session)) {
+    const v1 = getBtwSideMetadata(session)
+    if (!v1 || !isSessionID(v1.parent_session_id) || v1.parent_session_id === session.id) return undefined
+    if (v2Parent !== undefined && v2Parent !== v1.parent_session_id) return undefined
+    return v1.parent_session_id
+  }
+  if (!v2Present) return undefined
+  return v2Parent
 }
 
 function isFreshSideSession(side: Session, parent: Session): boolean {
@@ -31,7 +55,7 @@ function isFreshSideSession(side: Session, parent: Session): boolean {
 }
 
 export function isUsableSideParent(parent: Session, sessionID: string): boolean {
-  return parent.id === sessionID && parent.metadata?.[SIDE_PARENT_KEY] === undefined
+  return parent.id === sessionID && parent.metadata?.[SIDE_PARENT_KEY] === undefined && !hasBtwSideMetadataKey(parent)
 }
 
 export function createSideSessionCommands(
@@ -58,7 +82,7 @@ export function createSideSessionCommands(
       title: "Open a standalone OmO side session",
       description: "Start a text-only side session without copying parent context.",
       palette: true,
-      slash: { name: "omo-side", arguments: true },
+      slash: { name: "omo-side", aliases: ["omo-btw"], arguments: true },
       enabled: () => currentSession() !== undefined,
       run: async (input) => {
         const parentID = currentSession()
@@ -73,11 +97,13 @@ export function createSideSessionCommands(
             return
           }
           const hasQuery = Boolean(input?.trim())
-          const question = hasQuery ? input : await ui.dialog.prompt({
-            title: "OmO side session",
-            description: "Start a separate conversation without the original session's context.",
-            placeholder: "Ask a question",
-          })
+          const question = hasQuery
+            ? input
+            : await ui.dialog.prompt({
+                title: "OmO side session",
+                description: "Start a separate conversation without the original session's context.",
+                placeholder: "Ask a question",
+              })
           if (!question?.trim() || !isCurrent()) return
           const parent = hasQuery ? originalParent : await getParent(parentID)
           if (!isCurrent()) return
@@ -86,20 +112,34 @@ export function createSideSessionCommands(
             return
           }
 
+          const boundaryMessageID = await readSideBoundaryMessageID(session, parentID)
+          if (!isCurrent()) return
+          const metadata: SessionCreateMetadata = boundaryMessageID
+            ? {
+                [SIDE_PARENT_KEY]: parentID,
+                [BTW_SIDE_METADATA_KEY]: createBtwSideMetadata({
+                  parentSessionID: parentID,
+                  boundaryMessageID,
+                }),
+              }
+            : { [SIDE_PARENT_KEY]: parentID }
           const side = await session.create({
             title: "OmO side session",
             location: { directory: parent.location.directory },
             agent: parent.agent,
             model: parent.model,
             permissions: [...(parent.permissions ?? []), { action: "subagent", resource: "*", effect: "deny" }],
-            metadata: { [SIDE_PARENT_KEY]: parentID },
+            metadata,
           })
           if (!isCurrent()) return
           const latestParent = await getParent(parentID)
           if (!isCurrent()) return
-          if (!isUsableSideParent(latestParent, parentID) || !sameLocation(latestParent, parent) ||
+          if (
+            !isUsableSideParent(latestParent, parentID) ||
+            !sameLocation(latestParent, parent) ||
             !sameAgentAndModel(latestParent, parent) ||
-            JSON.stringify(latestParent.permissions) !== JSON.stringify(parent.permissions)) {
+            JSON.stringify(latestParent.permissions) !== JSON.stringify(parent.permissions)
+          ) {
             showWarning("The original session changed while opening the side session.")
             return
           }

@@ -20,6 +20,7 @@ import {
 import { errorMessage } from "../shared/error-type"
 import { log } from "../shared/logger"
 import { toPreviewTool } from "./preview-tool"
+import { assertV2TeamDeleteAccess, createV2TeamDeleteTool } from "./team-delete"
 import { wakeIdleTeamRecipients, type TeamLiveWakeContext } from "./team-live-wake"
 
 type LegacyToolResult = Awaited<ReturnType<ToolDefinition["execute"]>>
@@ -34,6 +35,10 @@ async function assertV1TeamGate(
   sessionID: string | undefined,
   config: TeamModeConfig,
 ): Promise<void> {
+  if (name === "team_delete") {
+    await assertV2TeamDeleteAccess(args, sessionID, config)
+    return
+  }
   const participant =
     sessionID === undefined ? ({ role: "neither" } as const) : await resolveTeamParticipant(sessionID, config)
   assertTeamToolGating({
@@ -105,7 +110,7 @@ function withTeamLiveWake(
   }
 }
 
-// shortcut: stock OpenCode 2.5.1 V2 exposes no plugin client (team_status concurrency is always zero, team_create/team_delete stay V1-only); team_send_message wakes already-idle recipients through the public session synthetic API and leaves delivery to the mailbox injector.
+// shortcut: stock OpenCode 2.5.1 V2 exposes no plugin client (team_status concurrency is always zero, team_create stays V1-only); team_delete reuses V1 deleteTeam with a public-session cleanup adapter and team_send_message wakes already-idle recipients through the public session synthetic API and leaves delivery to the mailbox injector.
 function buildTeamTools(
   config: TeamModeConfig,
   directory: string,
@@ -153,6 +158,7 @@ function buildTeamTools(
       gated("team_reject_shutdown", createTeamRejectShutdownTool(config, undefined)),
       directory,
     ),
+    toPreviewTool("team_delete", gated("team_delete", createV2TeamDeleteTool(config, wake?.session)), directory),
   ]
 }
 

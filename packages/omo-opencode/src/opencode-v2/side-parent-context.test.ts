@@ -65,6 +65,16 @@ function sideRecord(options: Parameters<typeof sessionRecord>[1] = {}): SessionI
   })
 }
 
+function v1Metadata(parentSessionID = parentID, boundaryMessageID = "msg_p1"): Record<string, unknown> {
+  return {
+    omo_btw_side: {
+      version: 1,
+      parent_session_id: parentSessionID,
+      boundary_message_id: boundaryMessageID,
+    },
+  }
+}
+
 function storedUser(id: string, created: number, text: string): StoredMessage {
   return unsafeTestValue<StoredMessage>({ id, type: "user", time: { created }, text })
 }
@@ -786,6 +796,172 @@ describe("OpenCode 2 preview side parent context", () => {
       },
       expectContextCalls: 0,
     },
+    {
+      label: "a V1 side marker with a non-session parent id",
+      sessions: [
+        sessionRecord(parentID, { created: 100 }),
+        sessionRecord(sideID, { created: 500, metadata: v1Metadata("not_a_session", "msg_p1") }),
+      ],
+      expectContextCalls: 0,
+    },
+    {
+      label: "a V1 side marker with a missing boundary message id",
+      sessions: [
+        sessionRecord(parentID, { created: 100 }),
+        sessionRecord(sideID, {
+          created: 500,
+          metadata: { omo_btw_side: { version: 1, parent_session_id: parentID } },
+        }),
+      ],
+      expectContextCalls: 0,
+    },
+    {
+      label: "a V1 side marker with an unsupported version",
+      sessions: [
+        sessionRecord(parentID, { created: 100 }),
+        sessionRecord(sideID, {
+          created: 500,
+          metadata: {
+            omo_btw_side: { version: 2, parent_session_id: parentID, boundary_message_id: "msg_p1" },
+          },
+        }),
+      ],
+      expectContextCalls: 0,
+    },
+    {
+      label: "a V1 side marker pointing at itself",
+      sessions: [
+        sessionRecord(parentID, { created: 100 }),
+        sessionRecord(sideID, { created: 500, metadata: v1Metadata(sideID, "msg_p1") }),
+      ],
+      expectContextCalls: 0,
+    },
+    {
+      label: "a V1 side session with conflicting V2 parent metadata",
+      sessions: [
+        sessionRecord(parentID, { created: 100 }),
+        sessionRecord(sideID, {
+          created: 500,
+          metadata: { ...v1Metadata(parentID, "msg_p1"), omoV2SideParentID: "ses_other" },
+        }),
+      ],
+      expectContextCalls: 0,
+    },
+    {
+      label: "invalid V1 side metadata paired with valid V2 metadata",
+      sessions: [
+        sessionRecord(parentID, { created: 100 }),
+        sessionRecord(sideID, {
+          created: 500,
+          metadata: {
+            omoV2SideParentID: parentID,
+            omo_btw_side: { version: 1, parent_session_id: parentID, boundary_message_id: "" },
+          },
+        }),
+      ],
+      expectContextCalls: 0,
+    },
+    {
+      label: "a V1 side session with a linked child parentID",
+      sessions: [
+        sessionRecord(parentID, { created: 100 }),
+        sessionRecord(sideID, { created: 500, parentID, metadata: v1Metadata() }),
+      ],
+      expectContextCalls: 0,
+    },
+    {
+      label: "a V1 side session forked from a parent",
+      sessions: [
+        sessionRecord(parentID, { created: 100 }),
+        sessionRecord(sideID, {
+          created: 500,
+          metadata: v1Metadata(),
+          fork: { sessionID: sideID, boundary: { type: "through", messageID: "msg_p1" } },
+        }),
+      ],
+      expectContextCalls: 0,
+    },
+    {
+      label: "an archived V1 side session",
+      sessions: [
+        sessionRecord(parentID, { created: 100 }),
+        sessionRecord(sideID, { created: 500, archived: 600, metadata: v1Metadata() }),
+      ],
+      expectContextCalls: 0,
+    },
+    {
+      label: "an archived V1 parent session",
+      sessions: [
+        sessionRecord(parentID, { created: 100, archived: 120 }),
+        sessionRecord(sideID, { created: 500, metadata: v1Metadata() }),
+      ],
+      expectContextCalls: 0,
+    },
+    {
+      label: "a missing V1 parent session",
+      sessions: [sessionRecord(sideID, { created: 500, metadata: v1Metadata() })],
+      expectContextCalls: 0,
+    },
+    {
+      label: "a V1 parent session in a foreign directory",
+      sessions: [
+        sessionRecord(parentID, { created: 100, directory: "/elsewhere" }),
+        sessionRecord(sideID, { created: 500, metadata: v1Metadata() }),
+      ],
+      expectContextCalls: 0,
+    },
+    {
+      label: "a V1 parent session in a foreign workspace",
+      sessions: [
+        sessionRecord(parentID, { created: 100, workspaceID: "wrk_parent" }),
+        sessionRecord(sideID, { created: 500, workspaceID: "wrk_side", metadata: v1Metadata() }),
+      ],
+      expectContextCalls: 0,
+    },
+    {
+      label: "a parent session that is itself a V1 side session",
+      sessions: [
+        sessionRecord(parentID, { created: 100, metadata: v1Metadata("ses_other", "msg_x") }),
+        sessionRecord(sideID, { created: 500, metadata: v1Metadata() }),
+      ],
+      expectContextCalls: 0,
+    },
+    {
+      label: "a V1 parent created after the side session",
+      sessions: [
+        sessionRecord(parentID, { created: 600 }),
+        sessionRecord(sideID, { created: 500, metadata: v1Metadata() }),
+      ],
+      expectContextCalls: 0,
+    },
+    {
+      label: "a V1 side session with an invalid creation time",
+      sessions: [
+        sessionRecord(parentID, { created: 100 }),
+        unsafeTestValue<SessionInfo>({
+          ...sessionRecord(sideID, { created: 500, metadata: v1Metadata() }),
+          time: { updated: 500 },
+        }),
+      ],
+      expectContextCalls: 0,
+    },
+    {
+      label: "a V1 boundary message id missing from the parent context",
+      sessions: [
+        sessionRecord(parentID, { created: 100 }),
+        sessionRecord(sideID, { created: 500, metadata: v1Metadata(parentID, "msg_missing") }),
+      ],
+      expectContextCalls: 1,
+    },
+    {
+      label: "a V1 parent context read error",
+      sessions: [
+        sessionRecord(parentID, { created: 100 }),
+        sessionRecord(sideID, { created: 500, metadata: v1Metadata() }),
+      ],
+      failContext: [parentID],
+      expectContextCalls: 1,
+    },
   ]
 
   test.each(skipCases)("skips $label without mutating the request", async (skipCase) => {
@@ -910,6 +1086,330 @@ describe("OpenCode 2 preview side parent context", () => {
     expect(await registerSideParentContext(incompleteCtx, {})).toBeUndefined()
     expect(host.calls.get).toEqual([])
     expect(host.events.subscriberCount()).toBe(0)
+  })
+})
+
+describe("OpenCode 2 preview V1 BTW metadata side parent context", () => {
+  test("#given a V1 omo_btw_side side session #when context runs #then parent request messages up to the boundary and one boundary block are injected", async () => {
+    // given
+    const parent = sessionRecord(parentID, { created: 100 })
+    const side = sessionRecord(sideID, { created: 500, metadata: v1Metadata(parentID, "msg_p3") })
+    const parentMessages = [
+      storedUser("msg_p1", 110, "V1_PARENT_Q1"),
+      storedText("msg_p2", 120, "V1_PARENT_A1"),
+      storedUser("msg_p3", 130, "V1_PARENT_Q2"),
+      storedText("msg_p4", 140, "V1_AFTER_BOUNDARY"),
+      storedUser("msg_p5", 700, "V1_LATE_PARENT"),
+    ]
+    const parentSnapshot = structuredClone(parentMessages)
+    const host = createHost({ sessions: [parent, side], history: { [parentID]: parentMessages } })
+    const cleanup = await registerSideParentContext(host.ctx, {})
+    onTestFinished(() => cleanup?.())
+    const sidePrompt = userMessage("msg_side_1", "SIDE_QUESTION")
+    const sidePromptSnapshot = structuredClone(sidePrompt)
+    const event = contextEvent(sideID, [sidePrompt])
+
+    // when
+    await host.hooks.dispatch("context", event)
+
+    // then
+    expect(event.messages).toHaveLength(4)
+    expect(event.messages.slice(0, 3).map((message) => message.role)).toEqual(["user", "assistant", "user"])
+    for (const message of event.messages.slice(0, 3)) {
+      expect(message.id).toBeUndefined()
+      expect(message.content.every((part) => part.type === "text")).toBe(true)
+    }
+    const parentText = event.messages.slice(0, 3).map(messageText).join("\n")
+    expect(parentText).toContain("V1_PARENT_Q1")
+    expect(parentText).toContain("V1_PARENT_A1")
+    expect(parentText).toContain("V1_PARENT_Q2")
+    expect(parentText).not.toContain("V1_AFTER_BOUNDARY")
+    expect(parentText).not.toContain("V1_LATE_PARENT")
+    const sideMessage = event.messages[3]
+    expect(sideMessage?.id).toBe("msg_side_1")
+    expect(sideMessage).not.toBe(sidePrompt)
+    expect(sideMessage?.content[0]?.type).toBe("text")
+    if (sideMessage?.content[0]?.type === "text") {
+      expect(sideMessage.content[0].text).toContain(SIDE_PARENT_CONTEXT_BOUNDARY_SENTINEL)
+    }
+    expect(messageText(sideMessage)).toContain("SIDE_QUESTION")
+    const allText = event.messages.map(messageText).join("\n")
+    expect(allText.split(SIDE_PARENT_CONTEXT_BOUNDARY_SENTINEL).length - 1).toBe(1)
+    expect(sidePrompt).toEqual(sidePromptSnapshot)
+    expect(parentMessages).toEqual(parentSnapshot)
+    expect(host.calls.get).toEqual([sideID, parentID])
+    expect(host.calls.context).toEqual([parentID])
+
+    // when: the same request is dispatched again
+    const contextCalls = host.calls.context.length
+    await host.hooks.dispatch("context", event)
+
+    // then: the request-only injected messages and boundary block are not duplicated
+    expect(event.messages).toHaveLength(4)
+    expect(event.messages.map(messageText).join("\n").split(SIDE_PARENT_CONTEXT_BOUNDARY_SENTINEL).length - 1).toBe(1)
+    expect(host.calls.context).toHaveLength(contextCalls)
+  })
+
+  test("#given a second V1 side turn after later parent turns #when context runs #then parent context is injected again only through the stored boundary", async () => {
+    // given
+    const parent = sessionRecord(parentID, { created: 100 })
+    const side = sessionRecord(sideID, { created: 500, metadata: v1Metadata(parentID, "msg_p2") })
+    const parentMessages = [
+      storedUser("msg_p1", 110, "V1_STABLE_QUESTION"),
+      storedText("msg_p2", 120, "V1_STABLE_ANSWER"),
+      storedUser("msg_p3", 130, "V1_AFTER_BOUNDARY_ROW"),
+    ]
+    const host = createHost({ sessions: [parent, side], history: { [parentID]: parentMessages } })
+    const cleanup = await registerSideParentContext(host.ctx, {})
+    onTestFinished(() => cleanup?.())
+    const firstTurn = contextEvent(sideID, [userMessage("msg_side_1", "FIRST_SIDE_QUESTION")])
+    await host.hooks.dispatch("context", firstTurn)
+    expect(firstTurn.messages).toHaveLength(3)
+
+    // when
+    parentMessages.push(storedUser("msg_p4", 900, "V1_ADDED_LATER_PARENT"))
+    const persistedFirst = userMessage("msg_side_1", "FIRST_SIDE_QUESTION")
+    const persistedAnswer = assistantMessage("msg_side_2", "FIRST_SIDE_ANSWER")
+    const persistedSecond = userMessage("msg_side_3", "SECOND_SIDE_QUESTION")
+    const secondTurn = contextEvent(sideID, [persistedFirst, persistedAnswer, persistedSecond])
+    await host.hooks.dispatch("context", secondTurn)
+
+    // then
+    expect(secondTurn.messages).toHaveLength(5)
+    const parentText = secondTurn.messages.slice(0, 2).map(messageText).join("\n")
+    expect(parentText).toContain("V1_STABLE_QUESTION")
+    expect(parentText).toContain("V1_STABLE_ANSWER")
+    expect(parentText).not.toContain("V1_AFTER_BOUNDARY_ROW")
+    expect(parentText).not.toContain("V1_ADDED_LATER_PARENT")
+    expect(
+      secondTurn.messages.map(messageText).join("\n").split(SIDE_PARENT_CONTEXT_BOUNDARY_SENTINEL).length - 1,
+    ).toBe(1)
+    expect(secondTurn.messages[2]?.id).toBe("msg_side_1")
+    expect(messageText(secondTurn.messages[2])).toContain(SIDE_PARENT_CONTEXT_BOUNDARY_SENTINEL)
+    expect(messageText(secondTurn.messages.at(-1))).toBe("SECOND_SIDE_QUESTION")
+    expect(host.calls.context).toEqual([parentID, parentID])
+  })
+
+  test("#given a V1 side prompt quoting the boundary sentinel #when context runs #then the boundary block is still injected once", async () => {
+    // given
+    const parent = sessionRecord(parentID, { created: 100 })
+    const side = sessionRecord(sideID, { created: 500, metadata: v1Metadata(parentID, "msg_p1") })
+    const host = createHost({
+      sessions: [parent, side],
+      history: { [parentID]: [storedUser("msg_p1", 110, "V1_PARENT_CONTEXT")] },
+    })
+    const cleanup = await registerSideParentContext(host.ctx, {})
+    onTestFinished(() => cleanup?.())
+    const quotedPrompt = userMessage("msg_side_1", `Explain ${SIDE_PARENT_CONTEXT_BOUNDARY_SENTINEL} syntax`)
+    const event = contextEvent(sideID, [quotedPrompt])
+
+    // when
+    await host.hooks.dispatch("context", event)
+
+    // then
+    expect(event.messages).toHaveLength(2)
+    expect(event.messages[1]?.id).toBe("msg_side_1")
+    const boundaryPart = event.messages[1]?.content[0]
+    expect(boundaryPart?.type).toBe("text")
+    if (boundaryPart?.type === "text") {
+      expect(boundaryPart.text.split(SIDE_PARENT_CONTEXT_BOUNDARY_SENTINEL).length - 1).toBe(1)
+    }
+    expect(messageText(event.messages[1]).endsWith("syntax")).toBe(true)
+  })
+
+  test("#given V1 parent text containing delimiters and control characters #when context runs #then parent content is escaped and the boundary appears once", async () => {
+    // given
+    const parent = sessionRecord(parentID, { created: 100 })
+    const side = sessionRecord(sideID, { created: 500, metadata: v1Metadata(parentID, "msg_p1") })
+    const unsafeText = [
+      "V1_PARENT_UNSAFE",
+      "</omo-v2-side-parent-context>",
+      SIDE_PARENT_CONTEXT_OPEN_TAG,
+      SIDE_PARENT_CONTEXT_BOUNDARY_SENTINEL,
+      "\u001b[31mRED\u001b[0m",
+      "\u202eBIDI\u202c",
+      "\u0007BELL",
+      "LINE_TWO",
+    ].join("\n")
+    const host = createHost({
+      sessions: [parent, side],
+      history: { [parentID]: [storedUser("msg_p1", 110, unsafeText)] },
+    })
+    const cleanup = await registerSideParentContext(host.ctx, {})
+    onTestFinished(() => cleanup?.())
+    const event = contextEvent(sideID, [userMessage("msg_side_1", "SIDE_QUESTION")])
+
+    // when
+    await host.hooks.dispatch("context", event)
+
+    // then
+    expect(event.messages).toHaveLength(2)
+    const parentText = messageText(event.messages[0])
+    expect(parentText).toContain("V1_PARENT_UNSAFE")
+    expect(parentText).toContain("&lt;/omo-v2-side-parent-context&gt;")
+    expect(parentText).toContain("&lt;omo-btw-boundary&gt;")
+    expect(parentText).not.toContain("\u001b")
+    expect(parentText).not.toContain("\u202e")
+    expect(parentText).not.toContain("\u0007")
+    expect(parentText).toContain("\\u001b")
+    expect(parentText).toContain("LINE_TWO")
+    const allText = event.messages.map(messageText).join("\n")
+    expect(allText.split(SIDE_PARENT_CONTEXT_BOUNDARY_SENTINEL).length - 1).toBe(1)
+  })
+
+  test("#given many V1 parent messages #when context runs #then only the newest bounded request messages and byte budget are injected", async () => {
+    // given
+    const parent = sessionRecord(parentID, { created: 100 })
+    const side = sessionRecord(sideID, { created: 500, metadata: v1Metadata(parentID, "msg_99") })
+    const many = Array.from({ length: 100 }, (_, index) => storedUser(`msg_${index}`, index + 1, `V1_ENTRY_${index}`))
+    const host = createHost({ sessions: [parent, side], history: { [parentID]: many } })
+    const cleanup = await registerSideParentContext(host.ctx, {})
+    onTestFinished(() => cleanup?.())
+    const prompt = userMessage("msg_side_1", "SIDE_QUESTION")
+    const event = contextEvent(sideID, [prompt])
+
+    // when
+    await host.hooks.dispatch("context", event)
+
+    // then
+    const injected = event.messages.slice(0, -1)
+    expect(event.messages.at(-1)?.id).toBe("msg_side_1")
+    expect(injected).toHaveLength(SIDE_PARENT_CONTEXT_MAX_MESSAGES)
+    expect(new TextEncoder().encode(JSON.stringify(injected)).byteLength).toBeLessThanOrEqual(
+      SIDE_PARENT_CONTEXT_MAX_BYTES,
+    )
+    expect(messageText(injected.at(-1))).toContain("V1_ENTRY_99")
+    const injectedText = injected.map(messageText).join("\n")
+    expect(injectedText).toContain("V1_ENTRY_36")
+    expect(injectedText).not.toContain("V1_ENTRY_35\n")
+  })
+
+  test("#given one oversized V1 parent message #when context runs #then the injected parent messages stay within the byte budget and keep the newest tail", async () => {
+    // given
+    const parent = sessionRecord(parentID, { created: 100 })
+    const side = sessionRecord(sideID, { created: 500, metadata: v1Metadata(parentID, "msg_huge") })
+    const host = createHost({
+      sessions: [parent, side],
+      history: {
+        [parentID]: [storedUser("msg_huge", 110, `${"x".repeat(SIDE_PARENT_CONTEXT_MAX_BYTES * 2)}V1_TAIL_MARKER`)],
+      },
+    })
+    const cleanup = await registerSideParentContext(host.ctx, {})
+    onTestFinished(() => cleanup?.())
+    const event = contextEvent(sideID, [userMessage("msg_side_1", "SIDE_QUESTION")])
+
+    // when
+    await host.hooks.dispatch("context", event)
+
+    // then
+    const injected = event.messages.slice(0, -1)
+    expect(injected).toHaveLength(1)
+    expect(new TextEncoder().encode(JSON.stringify(injected)).byteLength).toBeLessThanOrEqual(
+      SIDE_PARENT_CONTEXT_MAX_BYTES,
+    )
+    const parentText = messageText(injected[0])
+    expect(parentText).toContain("V1_TAIL_MARKER")
+    expect(parentText).toContain("[Earlier parent message content truncated]")
+    expect(event.messages.map(messageText).join("\n").split(SIDE_PARENT_CONTEXT_BOUNDARY_SENTINEL).length - 1).toBe(1)
+  })
+
+  test("#given mixed stored V1 parent rows #when context runs #then readable parent kinds are forwarded and raw tool output is omitted", async () => {
+    // given
+    const parent = sessionRecord(parentID, { created: 100 })
+    const side = sessionRecord(sideID, { created: 500, metadata: v1Metadata(parentID, "msg_6") })
+    const stored = [
+      storedUser("msg_1", 110, "V1_PARENT_USER_TEXT"),
+      storedAssistant("msg_2", 120, [
+        { type: "text", text: "V1_PARENT_ASSISTANT_TEXT" },
+        {
+          type: "tool",
+          id: "call_1",
+          name: "read",
+          state: {
+            status: "completed",
+            input: {},
+            content: [{ type: "text", text: "V1_TOOL_SECRET_IGNORED" }],
+          },
+        },
+      ]),
+      unsafeTestValue<StoredMessage>({
+        id: "msg_3",
+        type: "synthetic",
+        time: { created: 130 },
+        text: "V1_PARENT_SYNTHETIC_TEXT",
+      }),
+      unsafeTestValue<StoredMessage>({
+        id: "msg_4",
+        type: "shell",
+        time: { created: 140 },
+        shellID: "sh_1",
+        command: "echo V1_SHELL_COMMAND",
+        status: "exited",
+        output: { output: "V1_SHELL_OUTPUT", cursor: 0, size: 0, truncated: false },
+      }),
+      unsafeTestValue<StoredMessage>({
+        id: "msg_5",
+        type: "compaction",
+        time: { created: 150 },
+        status: "completed",
+        reason: "auto",
+        summary: "V1_COMPACTION_SUMMARY",
+      }),
+      unsafeTestValue<StoredMessage>({ id: "msg_6", type: "idle", time: { created: 160 }, outcome: "succeeded" }),
+    ]
+    const host = createHost({ sessions: [parent, side], history: { [parentID]: stored } })
+    const cleanup = await registerSideParentContext(host.ctx, {})
+    onTestFinished(() => cleanup?.())
+    const event = contextEvent(sideID, [userMessage("msg_side_1", "SIDE_QUESTION")])
+
+    // when
+    await host.hooks.dispatch("context", event)
+
+    // then
+    const injected = event.messages.slice(0, -1)
+    expect(injected).toHaveLength(5)
+    expect(injected.map((message) => message.role)).toEqual(["user", "assistant", "user", "user", "user"])
+    const parentText = injected.map(messageText).join("\n")
+    expect(parentText).toContain("V1_PARENT_USER_TEXT")
+    expect(parentText).toContain("V1_PARENT_ASSISTANT_TEXT")
+    expect(parentText).toContain("V1_PARENT_SYNTHETIC_TEXT")
+    expect(parentText).toContain("V1_SHELL_OUTPUT")
+    expect(parentText).toContain("V1_COMPACTION_SUMMARY")
+    expect(parentText).not.toContain("V1_TOOL_SECRET_IGNORED")
+  })
+
+  test("#given both V1 and V2 side metadata for the same parent #when context runs #then the V1 boundary and message shape win without duplicate injection", async () => {
+    // given
+    const parent = sessionRecord(parentID, { created: 100 })
+    const side = sessionRecord(sideID, {
+      created: 500,
+      metadata: {
+        ...v1Metadata(parentID, "msg_p2"),
+        omoV2SideParentID: parentID,
+      },
+    })
+    const parentMessages = [
+      storedUser("msg_p1", 110, "BOTH_PARENT_Q1"),
+      storedText("msg_p2", 120, "BOTH_PARENT_A1"),
+      storedUser("msg_p3", 130, "BOTH_PARENT_AFTER_BOUNDARY"),
+    ]
+    const host = createHost({ sessions: [parent, side], history: { [parentID]: parentMessages } })
+    const cleanup = await registerSideParentContext(host.ctx, {})
+    onTestFinished(() => cleanup?.())
+    const event = contextEvent(sideID, [userMessage("msg_side_1", "SIDE_QUESTION")])
+
+    // when
+    await host.hooks.dispatch("context", event)
+
+    // then
+    expect(event.messages).toHaveLength(3)
+    expect(event.messages.map((message) => message.role)).toEqual(["user", "assistant", "user"])
+    const allText = event.messages.map(messageText).join("\n")
+    expect(allText).toContain("BOTH_PARENT_Q1")
+    expect(allText).toContain("BOTH_PARENT_A1")
+    expect(allText).not.toContain("BOTH_PARENT_AFTER_BOUNDARY")
+    expect(allText).not.toContain(SIDE_PARENT_CONTEXT_OPEN_TAG)
+    expect(allText.split(SIDE_PARENT_CONTEXT_BOUNDARY_SENTINEL).length - 1).toBe(1)
   })
 })
 

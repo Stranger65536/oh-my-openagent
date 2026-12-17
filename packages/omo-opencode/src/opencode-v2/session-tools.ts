@@ -31,7 +31,7 @@ type V2AssistantMessage = Extract<V2SessionMessage, { type: "assistant" }>
 type V2AssistantTool = Extract<V2AssistantMessage["content"][number], { type: "tool" }>
 type V2AssistantToolState = V2AssistantTool["state"]
 
-// shortcut: OpenCode 2.5.1 public plugin session APIs expose only active context (after the last compaction) and no transcript API, so V2 session tools report native todos from the latest completed todowrite in that context and cannot read pre-compaction todo/transcript history until public APIs land.
+// shortcut: OpenCode 2.5.1 public plugin session APIs expose only active context (after the last compaction) and no transcript API; session tools report the latest completed todowrite in that context, falling back to the bounded observer snapshot (including ctx.storage across restarts) when compaction removed todowrite history, and still cannot read pre-compaction transcript history until public APIs land.
 function isSessionNotFoundError(error: unknown): boolean {
   if (!error || typeof error !== "object") return false
   const record = error as Record<string, unknown>

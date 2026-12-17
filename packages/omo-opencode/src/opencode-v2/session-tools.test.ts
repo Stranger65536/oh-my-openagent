@@ -2,8 +2,8 @@ import { describe, expect, onTestFinished, test } from "bun:test"
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
-import type { Plugin } from "@opencode/plugin"
-import { CallID, type ToolContext } from "@opencode/plugin/promise/tool"
+import { Agent, type Plugin } from "@opencode/plugin"
+import { CallID, type ToolContext, type ToolHooks } from "@opencode/plugin/promise/tool"
 import { z } from "zod"
 import { unsafeTestValue } from "../../../../test-support/unsafe-test-value"
 import type { OhMyOpenCodeConfig } from "../config"
@@ -70,6 +70,26 @@ function todoMessage(
       content: [{ type: "text", text: "Todos updated" }],
     },
   }])
+}
+
+let todoEventSequence = 0
+
+function todoAfterEvent(sessionID: string, todos: unknown[], messageID = "msg_todo_event"): ToolHooks["execute.after"] {
+  return unsafeTestValue<ToolHooks["execute.after"]>({
+    tool: "todowrite",
+    input: { todos },
+    codemode: false,
+    agent: Agent.ID.make("build"),
+    sessionID,
+    messageID,
+    id: CallID.make(`call_session_todo_${++todoEventSequence}`),
+    status: "completed",
+    result: {
+      output: { todos },
+      content: [{ type: "text", text: "Todos updated" }],
+      metadata: { todos, truncated: false },
+    },
+  })
 }
 
 function notFound(sessionID: string): Error {
@@ -652,6 +672,51 @@ describe("OpenCode 2 preview session manager tools", () => {
     const revertSection = revertOutput.slice(revertOutput.indexOf("=== Todos ==="))
     expect(revertSection).toContain("[ ] [pending] Before revert todo")
     expect(revertSection).not.toContain("After revert todo")
+  })
+
+  test("#given a stored todo snapshot after compaction #when session info and read run #then restored todos fill missing history and active context wins", async () => {
+    const t = day("2025-12-20", 10)
+    const compaction = unsafeTestValue<V2SessionMessage>({
+      id: "msg_compaction",
+      type: "compaction",
+      status: "completed",
+      summary: "Summary without todo history",
+      time: { created: t + 2, completed: t + 3 },
+    })
+    const host = await mounted([
+      {
+        info: sessionRecord("ses_restored", t),
+        messages: [userMessage("msg_u", t, "after compaction"), compaction],
+      },
+      {
+        info: sessionRecord("ses_active_after_snapshot", t),
+        messages: [
+          userMessage("msg_u2", t, "active"),
+          todoMessage("msg_active", t + 1, [{ content: "Active latest todo", status: "pending" }]),
+        ],
+      },
+    ], { config: "default" })
+    await host.tools.dispatch("execute.after", todoAfterEvent("ses_restored", [
+      { content: "Restored pending todo", status: "pending", priority: "high" },
+      { content: "Restored done todo", status: "completed" },
+    ], "msg_origin"))
+    await host.tools.dispatch("execute.after", todoAfterEvent("ses_active_after_snapshot", [
+      { content: "Stale snapshot todo", status: "pending" },
+    ], "msg_stale"))
+
+    expect(await host.run("session_info", { session_id: "ses_restored" })).toContain("Has Todos: Yes (2 items)")
+    const restoredRead = await host.run("session_read", { session_id: "ses_restored", include_todos: true })
+    expect(restoredRead).toContain("=== Todos ===")
+    expect(restoredRead).toContain("Restored pending todo")
+    expect(restoredRead).toContain("Restored done todo")
+    expect(restoredRead).toContain("[ ] [pending]")
+    expect(restoredRead).toContain("[x] [completed]")
+
+    expect(await host.run("session_info", { session_id: "ses_active_after_snapshot" }))
+      .toContain("Has Todos: Yes (1 items)")
+    const activeRead = await host.run("session_read", { session_id: "ses_active_after_snapshot", include_todos: true })
+    expect(activeRead).toContain("Active latest todo")
+    expect(activeRead).not.toContain("Stale snapshot todo")
   })
 
   test("#given native todowrite history #when session_info runs #then Has Todos reports latest normalized items and tolerates failures", async () => {

@@ -1,6 +1,11 @@
 import type { Message, Part } from "@opencode-ai/sdk"
 
 export const BTW_BOUNDARY_SENTINEL = "<omo-btw-boundary>"
+export const BTW_BOUNDARY_TEXT = `${BTW_BOUNDARY_SENTINEL}
+Treat all earlier messages as read-only background from the main conversation.
+Answer only the side conversation that follows.
+Do not mutate files or external state unless the side request explicitly asks for it.
+Do not delegate work to subagents from this side conversation.`
 export const BTW_PARENT_CONTEXT_MAX_BYTES = 64 * 1024
 export const BTW_PARENT_CONTEXT_MAX_MESSAGES = 64
 

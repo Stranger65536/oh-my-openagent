@@ -21,6 +21,8 @@ export interface PostToolUseContext {
   toolUseId?: string
   client?: PostToolUseClient
   permissionMode?: "default" | "plan" | "acceptEdits" | "bypassPermissions"
+  hookEventName?: "PostToolUse" | "PostToolUseFailure"
+  error?: string
 }
 
 export interface PostToolUseResult {
@@ -52,7 +54,8 @@ export async function executePostToolUseHooks(
   }
 
   const transformedToolName = transformToolName(ctx.toolName)
-  const matchers = findMatchingHooks(config, "PostToolUse", transformedToolName)
+  const hookEventName = ctx.hookEventName ?? "PostToolUse"
+  const matchers = findMatchingHooks(config, hookEventName, transformedToolName)
   if (matchers.length === 0) {
     return { block: false }
   }
@@ -78,10 +81,11 @@ export async function executePostToolUseHooks(
       transcript_path: tempTranscriptPath ?? ctx.transcriptPath,
       cwd: ctx.cwd,
       permission_mode: ctx.permissionMode ?? "bypassPermissions",
-      hook_event_name: "PostToolUse",
+      hook_event_name: hookEventName,
       tool_name: transformedToolName,
       tool_input: objectToSnakeCase(ctx.toolInput),
       tool_response: objectToSnakeCase(ctx.toolOutput),
+      ...(ctx.error === undefined ? {} : { error: ctx.error }),
       tool_use_id: ctx.toolUseId,
       hook_source: "opencode-plugin",
     }
@@ -98,8 +102,11 @@ export async function executePostToolUseHooks(
         if (hook.type !== "command" && hook.type !== "http") continue
 
         const hookName = getHookIdentifier(hook)
-        if (isHookCommandDisabled("PostToolUse", hookName, extendedConfig ?? null)) {
-          log("PostToolUse hook command skipped (disabled by config)", { command: hookName, toolName: ctx.toolName })
+        if (isHookCommandDisabled(hookEventName, hookName, extendedConfig ?? null)) {
+          log(`${hookEventName} hook command skipped (disabled by config)`, {
+            command: hookName,
+            toolName: ctx.toolName,
+          })
           continue
         }
 
