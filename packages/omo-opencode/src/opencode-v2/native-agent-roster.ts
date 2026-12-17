@@ -1,5 +1,5 @@
 import { parseModelString } from "@oh-my-opencode/model-core"
-import { Model, Provider, type Plugin } from "@opencode/plugin"
+import { Agent, Model, Provider, type Plugin } from "@opencode/plugin"
 import type { AgentEditor } from "@opencode/plugin/promise/agent"
 import { log } from "../shared/logger"
 
@@ -74,6 +74,7 @@ export function planDemotionContribution(
   nativePlan: NativeAgent | undefined,
   demoteConfig: Record<string, unknown>,
   model: Model.Ref | undefined,
+  displayName?: string,
 ): Contribution | undefined {
   if (!nativePlan) return undefined
   return (editor) => {
@@ -82,6 +83,7 @@ export function planDemotionContribution(
       agent.mode = "subagent"
       agent.hidden = true
       if (model) agent.model = model
+      if (displayName !== undefined) agent.name = Agent.Name.make(displayName)
       if (typeof demoteConfig.temperature === "number") agent.request.body.temperature = demoteConfig.temperature
       if (typeof demoteConfig.top_p === "number") agent.request.body.top_p = demoteConfig.top_p
     })
@@ -89,12 +91,16 @@ export function planDemotionContribution(
 }
 
 // V1 hides native build while Sisyphus is active. V2 keeps its native mode and permissions so the host default and model selection stay intact.
-export function hiddenBuildContribution(nativeBuild: NativeAgent | undefined): Contribution | undefined {
+export function hiddenBuildContribution(
+  nativeBuild: NativeAgent | undefined,
+  displayName?: string,
+): Contribution | undefined {
   if (!nativeBuild) return undefined
   return (editor) => {
     if (!editor.get("build")) return
     editor.update("build", (agent) => {
       agent.hidden = true
+      if (displayName !== undefined) agent.name = Agent.Name.make(displayName)
     })
   }
 }

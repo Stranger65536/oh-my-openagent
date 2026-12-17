@@ -2,7 +2,13 @@ import { expect, onTestFinished, test } from "bun:test"
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { TEAM_MODE_PROMPT, ULTRAWORK_GEMINI_PROMPT, ULTRAWORK_GPT_PROMPT } from "@oh-my-opencode/prompts-core"
+import {
+  TEAM_MODE_PROMPT,
+  ULTRAWORK_DEFAULT_PROMPT,
+  ULTRAWORK_GEMINI_PROMPT,
+  ULTRAWORK_GLM_PROMPT,
+  ULTRAWORK_GPT_PROMPT,
+} from "@oh-my-opencode/prompts-core"
 import { Agent, Model, Provider, Skill, type Plugin } from "@opencode/plugin"
 import type { SessionContext, SessionPrompt } from "@opencode/plugin/promise/session"
 import { createMcpTestHost } from "./mcp-test-host"
@@ -30,6 +36,10 @@ function fixture(config: unknown = {}, experimentalV2 = true) {
   })
   let counter = 0
   const history = new Map<SessionPrompt["sessionID"], Stored[]>()
+  const sessionInfos = new Map<
+    SessionPrompt["sessionID"],
+    { parentID?: string; metadata?: Record<string, unknown> } | Error
+  >()
   let hold: Promise<void> | undefined
   const hooks = createSessionHookTestHost(async ({ sessionID }) => {
     const stored = history.get(sessionID) ?? []
@@ -43,6 +53,11 @@ function fixture(config: unknown = {}, experimentalV2 = true) {
     location: { directory, workspaceID: undefined },
     session: {
       ...hooks.session,
+      get({ sessionID }: { sessionID: SessionPrompt["sessionID"] }) {
+        const info = sessionInfos.get(sessionID)
+        if (info instanceof Error) throw info
+        return Promise.resolve({ id: sessionID, ...(info ?? {}) })
+      },
       prompt() {
         throw new Error("Unexpected plugin prompt admission")
       },
@@ -181,6 +196,12 @@ function fixture(config: unknown = {}, experimentalV2 = true) {
     settle,
     compact,
     history,
+    setSessionInfo(
+      sessionID: SessionPrompt["sessionID"],
+      info: { parentID?: string; metadata?: Record<string, unknown> } | Error,
+    ) {
+      sessionInfos.set(sessionID, info)
+    },
     holdReads: (until: Promise<void>) => {
       hold = until
     },
@@ -600,4 +621,191 @@ test("disposes the prompt hook if context registration fails", async () => {
   await expect(setup).rejects.toBe(failure)
   expect((await host.admit("ulw")).metadata).toBeUndefined()
   expect(userParts(await host.request())).toEqual([["ulw"]])
+})
+
+test("skips keyword guidance for linked child sessions while keeping main, unlinked side and synthetic prompts", async () => {
+  const host = fixture()
+  const child = "ses_child" as SessionPrompt["sessionID"]
+  const side = "ses_side" as SessionPrompt["sessionID"]
+  host.setSessionInfo(child, { parentID: sessionA })
+  host.setSessionInfo(side, { metadata: { omoV2SideParentID: sessionA } })
+  const cleanup = await opencodeV2Server.setup(host.context)
+  onTestFinished(async () => {
+    await cleanup?.()
+  })
+
+  const mainText = "ulw on main"
+  const sideText = "ulw on side"
+  const childText = "ulw team mode on child"
+  const mainAdmission = await host.admit(mainText)
+  const sideAdmission = await host.admit(sideText, { sessionID: side })
+  const childAdmission = await host.admit(childText, { sessionID: child })
+  expect(childAdmission.metadata).toBeUndefined()
+  childAdmission.metadata = Object.fromEntries(
+    Object.entries(mainAdmission.metadata ?? {}).map(([key, value]) => [
+      key,
+      { ...(value as object), sessionID: child, messageID: String(childAdmission.id) },
+    ]),
+  )
+  const synthetic = await host.admit("ulw synthetic side", { sessionID: side, synthetic: true })
+
+  expect(sideAdmission.metadata?.["oh-my-openagent.keyword-detector"]).toBeDefined()
+  expect(synthetic.metadata).toBeUndefined()
+
+  expect(userParts(await host.request())).toEqual([[guidance(mainText, ULTRAWORK_GPT_PROMPT)]])
+  expect(userParts(await host.request(side))).toEqual([
+    [guidance(sideText, ULTRAWORK_GPT_PROMPT)],
+    ["ulw synthetic side"],
+  ])
+  const childRequest = await host.request(child)
+  expect(userParts(childRequest)).toEqual([[childText]])
+  expect(childRequest.system).toEqual([])
+})
+
+test("applies default ultrawork only to main sessions and keeps explicit side keyword guidance", async () => {
+  const host = fixture({ "[opencode]": { default_mode: { ultrawork: true } } })
+  const side = "ses_side" as SessionPrompt["sessionID"]
+  const child = "ses_child" as SessionPrompt["sessionID"]
+  host.setSessionInfo(side, { metadata: { omoV2SideParentID: sessionA } })
+  host.setSessionInfo(child, { parentID: sessionA })
+  const cleanup = await opencodeV2Server.setup(host.context)
+  onTestFinished(async () => {
+    await cleanup?.()
+  })
+
+  await host.admit("plain main")
+  await host.admit("plain side", { sessionID: side })
+  const sideText = "ulw explicit side"
+  await host.admit(sideText, { sessionID: side })
+  await host.admit("plain child", { sessionID: child })
+
+  const mainRequest = await host.request()
+  expect(mainRequest.system.map(({ text }) => text)).toEqual([ULTRAWORK_GPT_PROMPT])
+  expect(userParts(mainRequest)).toEqual([["plain main"]])
+
+  const sideRequest = await host.request(side)
+  expect(sideRequest.system).toEqual([])
+  expect(userParts(sideRequest)).toEqual([["plain side"], [guidance(sideText, ULTRAWORK_GPT_PROMPT)]])
+
+  const childRequest = await host.request(child)
+  expect(childRequest.system).toEqual([])
+  expect(userParts(childRequest)).toEqual([["plain child"]])
+})
+
+test("filters non-ultrawork keyword guidance and metadata on side sessions", async () => {
+  const host = fixture()
+  const side = "ses_side" as SessionPrompt["sessionID"]
+  host.setSessionInfo(side, { metadata: { omoV2SideParentID: sessionA } })
+  const cleanup = await opencodeV2Server.setup(host.context)
+  onTestFinished(async () => {
+    await cleanup?.()
+  })
+
+  const teamAdmission = await host.admit("team mode on side", { sessionID: side })
+  const searchAdmission = await host.admit("search on side", { sessionID: side })
+  const ultraAdmission = await host.admit("ulw on side", { sessionID: side })
+
+  expect(teamAdmission.metadata?.["oh-my-openagent.keyword-detector"]).toBeUndefined()
+  expect(searchAdmission.metadata?.["oh-my-openagent.keyword-detector"]).toBeUndefined()
+  expect(ultraAdmission.metadata?.["oh-my-openagent.keyword-detector"]).toBeDefined()
+  expect(userParts(await host.request(side))).toEqual([
+    ["team mode on side"],
+    ["search on side"],
+    [guidance("ulw on side", ULTRAWORK_GPT_PROMPT)],
+  ])
+})
+
+test("filters pre-seeded non-ultrawork admission metadata on side replay", async () => {
+  const host = fixture()
+  const side = "ses_side" as SessionPrompt["sessionID"]
+  host.setSessionInfo(side, { metadata: { omoV2SideParentID: sessionA } })
+  const cleanup = await opencodeV2Server.setup(host.context)
+  onTestFinished(async () => {
+    await cleanup?.()
+  })
+
+  const teamOnly = await host.admit("team mode preseeded", { sessionID: side })
+  teamOnly.metadata = {
+    "oh-my-openagent.keyword-detector": { sessionID: side, messageID: String(teamOnly.id), types: ["team"] },
+  }
+  const mixed = await host.admit("ulw team mode preseeded", { sessionID: side })
+  mixed.metadata = {
+    "oh-my-openagent.keyword-detector": {
+      sessionID: side,
+      messageID: String(mixed.id),
+      types: ["ultrawork", "team"],
+    },
+  }
+
+  expect(userParts(await host.request(side))).toEqual([
+    ["team mode preseeded"],
+    [guidance("ulw team mode preseeded", ULTRAWORK_GPT_PROMPT)],
+  ])
+})
+
+test("keeps explicit keyword guidance when session lookup fails but withholds default ultrawork", async () => {
+  const host = fixture({ "[opencode]": { default_mode: { ultrawork: true } } })
+  host.setSessionInfo(sessionB, new Error("fixture session lookup failure"))
+  const cleanup = await opencodeV2Server.setup(host.context)
+  onTestFinished(async () => {
+    await cleanup?.()
+  })
+
+  const text = "ulw fallback session"
+  await host.admit(text, { sessionID: sessionB })
+  const request = await host.request(sessionB)
+  expect(userParts(request)).toEqual([[guidance(text, ULTRAWORK_GPT_PROMPT)]])
+  expect(request.system).toEqual([])
+})
+
+test.each([
+  { label: "GPT", model: gpt, prompt: ULTRAWORK_GPT_PROMPT },
+  { label: "Gemini", model: Model.Ref.parse("fixture/gemini-3-pro"), prompt: ULTRAWORK_GEMINI_PROMPT },
+  { label: "GLM", model: Model.Ref.parse("fixture/glm-5.2"), prompt: ULTRAWORK_GLM_PROMPT },
+  { label: "default", model: Model.Ref.parse("fixture/claude-sonnet-4-6"), prompt: ULTRAWORK_DEFAULT_PROMPT },
+])("routes ultrawork guidance from the resolved provider/model: $label", async ({ model, prompt }) => {
+  const host = fixture()
+  const cleanup = await opencodeV2Server.setup(host.context)
+  onTestFinished(async () => {
+    await cleanup?.()
+  })
+  const text = "ulw model route"
+  await host.admit(text)
+  expect(userParts(await host.request(sessionA, model))).toEqual([[guidance(text, prompt)]])
+})
+
+test("preserves explicit runtime variant while rendering keyword guidance", async () => {
+  const host = fixture()
+  const cleanup = await opencodeV2Server.setup(host.context)
+  onTestFinished(async () => {
+    await cleanup?.()
+  })
+  const text = "ulw with runtime variant"
+  await host.admit(text)
+  for (const variant of ["max", "default", "low"] as const) {
+    const model = { ...gpt, variant: Model.VariantID.make(variant) }
+    const event = await host.request(sessionA, model)
+    expect(event.model).toEqual(model)
+    expect(event.model.variant).toBe(variant)
+    expect(userParts(event)).toEqual([[guidance(text, ULTRAWORK_GPT_PROMPT)]])
+  }
+})
+
+test("clears keyword session policy on cleanup and re-registration", async () => {
+  const host = fixture()
+  const sessionC = "ses_c" as SessionPrompt["sessionID"]
+  host.setSessionInfo(sessionC, { parentID: sessionA })
+  const first = await opencodeV2Server.setup(host.context)
+  await host.admit("ulw while child", { sessionID: sessionC })
+  expect(userParts(await host.request(sessionC))).toEqual([["ulw while child"]])
+  await first?.()
+
+  host.setSessionInfo(sessionC, {})
+  const second = await opencodeV2Server.setup(host.context)
+  onTestFinished(async () => {
+    await second?.()
+  })
+  const text = "ulw after cleanup"
+  await host.admit(text, { sessionID: sessionC })
+  expect(userParts(await host.request(sessionC))).toEqual([["ulw while child"], [guidance(text, ULTRAWORK_GPT_PROMPT)]])
 })

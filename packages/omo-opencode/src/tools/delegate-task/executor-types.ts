@@ -14,6 +14,8 @@ export interface ExecutorContext {
   client: OpencodeClient
   directory: string
   userCategories?: CategoriesConfig
+  /** Public host model catalog for callers that cannot rely on the V1 connected-provider cache. */
+  availableModelsCatalog?: ReadonlySet<string>
   gitMasterConfig?: GitMasterConfig
   sisyphusJuniorModel?: string
   browserProvider?: BrowserAutomationProvider

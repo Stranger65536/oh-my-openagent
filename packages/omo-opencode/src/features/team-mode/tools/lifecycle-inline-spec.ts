@@ -40,6 +40,7 @@ export type TeamCreateExecutorConfig = {
   sisyphusJuniorModel?: string
   agentOverrides?: AgentOverrides
   claudeCodeAgentsEnabled?: boolean
+  availableModelsCatalog?: ReadonlySet<string>
 }
 
 export function resolveDefaultInlineCategory(userCategories?: CategoriesConfig): string | undefined {

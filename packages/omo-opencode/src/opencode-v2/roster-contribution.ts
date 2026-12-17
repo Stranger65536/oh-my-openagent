@@ -9,12 +9,13 @@ export function contribution(
   model: Model.Ref,
   disabledTools: string[],
   prometheusMdOnlyGuardActive: boolean,
+  displayName: string = id,
 ): Contribution {
   return (editor) => {
     const existed = editor.get(id) !== undefined
     const hostRules = editor.get("build")?.permissions
     editor.update(id, (agent) => {
-      agent.name = Agent.Name.make(id)
+      agent.name = Agent.Name.make(displayName)
       if (!existed) agent.mode = config.mode ?? "subagent"
       agent.model = model
       agent.description = config.description

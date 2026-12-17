@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test"
+import { afterAll, beforeAll, describe, expect, it } from "bun:test"
 import type { KeyEvent } from "@opentui/core"
 import type { Context, DialogSelectOptions, KeymapCommand, KeymapLayer, Route, SlotClaim, ToastOptions } from "@opencode/plugin/tui/context"
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
@@ -10,11 +10,28 @@ import { NATIVE_EDITION_GUIDE_URL, NATIVE_EDITION_INSTALL_COMMAND } from "../cli
 import tuiModule from "../tui"
 import { showOpenCodeV2Notice } from "./tui-entry"
 
+let startupDisabledDirectory = ""
+
+beforeAll(() => {
+  startupDisabledDirectory = mkdtempSync(join(tmpdir(), "omo-v2-tui-startup-disabled-"))
+  mkdirSync(join(startupDisabledDirectory, ".omo"), { recursive: true })
+  writeFileSync(
+    join(startupDisabledDirectory, ".omo", "omo.json"),
+    JSON.stringify({
+      "[opencode]": { disabled_hooks: ["native-edition-nudge", "legacy-plugin-toast", "auto-update-checker"] },
+    }),
+  )
+})
+
+afterAll(() => {
+  if (startupDisabledDirectory) rmSync(startupDisabledDirectory, { recursive: true, force: true })
+})
+
 type ShownToast = { readonly title: string; readonly message: string; readonly variant: string }
 
 function recordingHost({
   options = { experimentalV2: true },
-  directory = tmpdir(),
+  directory = startupDisabledDirectory,
   parentID = "ses_parent",
 }: { options?: Context["options"]; directory?: string; parentID?: string } = {}) {
   const slots = new Set<SlotClaim>()
@@ -45,6 +62,12 @@ function recordingHost({
   let panel: ReturnType<Context["ui"]["panel"]["current"]>
   const createInputs: Parameters<Context["client"]["session"]["create"]>[0][] = []
   const prompts: Parameters<Context["client"]["session"]["prompt"]>[0][] = []
+  const interruptInputs: Parameters<Context["client"]["session"]["interrupt"]>[0][] = []
+  const removeInputs: Parameters<Context["client"]["session"]["remove"]>[0][] = []
+  let status: "idle" | "running" = "idle"
+  let inbox: unknown[] = []
+  let permissions: unknown[] = []
+  let forms: unknown[] = []
   const session = {
     get: async ({ sessionID }: { sessionID: string }) => {
       const record = sessions.get(sessionID)
@@ -60,6 +83,14 @@ function recordingHost({
       return side
     },
     prompt: async (input: (typeof prompts)[number]) => { prompts.push(input) },
+    interrupt: async (input: Parameters<Context["client"]["session"]["interrupt"]>[0]) => {
+      interruptInputs.push(input)
+      return unsafeTestValue<Awaited<ReturnType<Context["client"]["session"]["interrupt"]>>>({})
+    },
+    remove: async (input: Parameters<Context["client"]["session"]["remove"]>[0]) => {
+      removeInputs.push(input)
+      sessions.delete(input.sessionID)
+    },
   }
   const choices: Array<DialogSelectOptions<string>> = []
   const dialog = {
@@ -79,6 +110,7 @@ function recordingHost({
   const context = {
     options,
     location: { directory },
+    app: { version: "2.5.1", channel: "latest" },
     client: { session },
     keymap: {
       layer: (factory: () => KeymapLayer) => {
@@ -99,10 +131,10 @@ function recordingHost({
       },
       session: {
         get: (id: string) => id === side.id ? side : id === parent.id ? parent : undefined,
-        status: () => "idle",
-        pending: { list: () => [] },
-        permission: { list: () => [] },
-        form: { list: () => [] },
+        status: () => status,
+        pending: { list: () => inbox },
+        permission: { list: () => permissions },
+        form: { list: () => forms },
       },
       job: { list: () => [] },
     },
@@ -142,9 +174,13 @@ function recordingHost({
   }
   return {
     context: context as unknown as Context, shown, slots, listeners, commands, router, panel: context.ui.panel,
-    parent, side, child, sessions, session, dialog, choices, createInputs, prompts,
+    parent, side, child, sessions, session, dialog, choices, createInputs, prompts, interruptInputs, removeInputs,
     setMode: (next: string) => { mode = next },
     setPending: (keys: string[]) => { pendingKeys = keys },
+    setStatus: (next: "idle" | "running") => { status = next },
+    setInbox: (next: unknown[]) => { inbox = next },
+    setPermissions: (next: unknown[]) => { permissions = next },
+    setForms: (next: unknown[]) => { forms = next },
   }
 }
 
@@ -157,6 +193,23 @@ function keyEvent(name: string, eventType: "press" | "repeat" | "release" = "pre
     shift: false,
     option: false,
     sequence: "",
+    number: false,
+    raw: "",
+    source: "raw",
+    preventDefault: () => undefined,
+    stopPropagation: () => undefined,
+  })
+}
+
+function ctrlCKeyEvent(): KeyEvent {
+  return unsafeTestValue<KeyEvent>({
+    name: "c",
+    eventType: "press",
+    ctrl: true,
+    meta: false,
+    shift: false,
+    option: false,
+    sequence: "\u0003",
     number: false,
     raw: "",
     source: "raw",
@@ -309,7 +362,7 @@ describe("OpenCode 2 TUI notice", () => {
 
     // then
     expect([...host.commands.values()].map((command) => command.slash?.name)).toEqual([
-      "omo-panel", "omo-children", "omo-sides", "omo-side", "omo-side-back",
+      "omo-panel", "omo-children", "omo-sides", "omo-side", "omo-side-back", "omo-side-close",
     ])
     await cleanup()
   })
@@ -1123,5 +1176,108 @@ describe("OpenCode 2 TUI side shortcuts", () => {
     // then
     expect(host.router.current()).toEqual({ type: "session", sessionID: host.side.id })
     await cleanup()
+  })
+})
+
+describe("OpenCode 2 TUI side close", () => {
+  it("closes and deletes an idle retained side from /omo-side-close and returns to the parent", async () => {
+    // given
+    const host = recordingHost()
+    host.router.navigate({ type: "session", sessionID: host.side.id })
+    const cleanup = await setupHost(host)
+
+    // when
+    await slashCommand(host, "omo-side-close").run()
+
+    // then
+    expect(host.interruptInputs).toEqual([{ sessionID: host.side.id }])
+    expect(host.removeInputs).toEqual([{ sessionID: host.side.id }])
+    expect(host.router.current()).toEqual({ type: "session", sessionID: host.parent.id })
+    expect(host.shown.map((toast) => toast.variant)).toEqual(["warning"])
+    expect(host.sessions.has(host.side.id)).toBe(false)
+    await cleanup()
+  })
+
+  it("binds Ctrl+C, closes an idle side, and yields non-side Ctrl+C to the host", async () => {
+    // given
+    const host = recordingHost()
+    host.router.navigate({ type: "session", sessionID: host.side.id })
+    const cleanup = await setupHost(host)
+    const close = host.commands.get("omo.side.close")
+    if (!close) throw new Error("Missing side close command")
+
+    // when
+    const pending = close.run(undefined, ctrlCKeyEvent())
+
+    // then
+    expect(close.bind).toBe("ctrl+c")
+    expect(close.slash).toEqual({ name: "omo-side-close" })
+    expect(pending).not.toBe(false)
+    await pending
+    expect(host.router.current()).toEqual({ type: "session", sessionID: host.parent.id })
+    expect(host.removeInputs).toEqual([{ sessionID: host.side.id }])
+    expect(close.run(undefined, ctrlCKeyEvent())).toBe(false)
+    expect(host.removeInputs).toHaveLength(1)
+    await cleanup()
+  })
+
+  it("keeps /omo-side-back return-without-delete, closes a running side, and yields Ctrl+C when modal", async () => {
+    // given
+    const host = recordingHost()
+    host.router.navigate({ type: "session", sessionID: host.side.id })
+    const cleanup = await setupHost(host)
+    const close = host.commands.get("omo.side.close")
+    if (!close) throw new Error("Missing side close command")
+
+    // when
+    await slashCommand(host, "omo-side-back").run()
+    expect(host.router.current()).toEqual({ type: "session", sessionID: host.parent.id })
+    expect(host.interruptInputs).toEqual([])
+    expect(host.removeInputs).toEqual([])
+    host.router.navigate({ type: "session", sessionID: host.side.id })
+    host.setStatus("running")
+    host.setMode("modal")
+    expect(close.run(undefined, ctrlCKeyEvent())).toBe(false)
+    expect(host.removeInputs).toEqual([])
+    host.setMode("base")
+    const pending = close.run(undefined, ctrlCKeyEvent())
+    expect(pending).not.toBe(false)
+    await pending
+
+    // then
+    expect(host.router.current()).toEqual({ type: "session", sessionID: host.parent.id })
+    expect(host.interruptInputs).toEqual([{ sessionID: host.side.id }])
+    expect(host.removeInputs).toEqual([{ sessionID: host.side.id }])
+    await cleanup()
+  })
+
+  it("drops a pending close after cleanup without navigation or deletion", async () => {
+    // given
+    const host = recordingHost()
+    host.router.navigate({ type: "session", sessionID: host.side.id })
+    const cleanup = await setupHost(host)
+    const requested = Promise.withResolvers<void>()
+    const loaded = Promise.withResolvers<typeof host.parent>()
+    const get = host.session.get
+    host.session.get = async (input) => {
+      if (input.sessionID !== host.parent.id) return get(input)
+      requested.resolve()
+      return loaded.promise
+    }
+    const close = host.commands.get("omo.side.close")
+    if (!close) throw new Error("Missing side close command")
+
+    // when
+    const pending = close.run()
+    await Promise.race([requested.promise, Promise.resolve(pending).then(() => { throw new Error("No parent read") })])
+    await cleanup()
+    loaded.resolve(host.parent)
+    await pending
+
+    // then
+    expect(host.router.current()).toEqual({ type: "session", sessionID: host.side.id })
+    expect(host.interruptInputs).toEqual([])
+    expect(host.removeInputs).toEqual([])
+    expect(host.listeners.size).toBe(0)
   })
 })

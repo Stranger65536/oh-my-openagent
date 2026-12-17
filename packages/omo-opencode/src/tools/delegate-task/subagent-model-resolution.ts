@@ -60,7 +60,10 @@ export async function resolveSubagentModel(
     canonicalModels?.slice(1) ?? agentOverride?.fallback_models ?? agentCategoryConfig?.fallback_models,
   )
 
-  const availableModels = await getAvailableModelsForDelegateTask(executorCtx.client)
+  const availableModels = await getAvailableModelsForDelegateTask(
+    executorCtx.client,
+    executorCtx.availableModelsCatalog,
+  )
   const normalizedMatchedModel = matchedAgent.model ? normalizeModelFormat(matchedAgent.model) : undefined
   const matchedAgentModelStr = normalizedMatchedModel
     ? `${normalizedMatchedModel.providerID}/${normalizedMatchedModel.modelID}`

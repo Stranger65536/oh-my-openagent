@@ -20,6 +20,8 @@ import {
 import { errorMessage } from "../shared/error-type"
 import { log } from "../shared/logger"
 import { toPreviewTool } from "./preview-tool"
+import { cleanupWithTeamMemberSystemHook } from "./team-member-system"
+import { createV2TeamCreateTool } from "./team-create"
 import { assertV2TeamDeleteAccess, createV2TeamDeleteTool } from "./team-delete"
 import { wakeIdleTeamRecipients, type TeamLiveWakeContext } from "./team-live-wake"
 
@@ -110,16 +112,22 @@ function withTeamLiveWake(
   }
 }
 
-// shortcut: stock OpenCode 2.5.1 V2 exposes no plugin client (team_status concurrency is always zero, team_create stays V1-only); team_delete reuses V1 deleteTeam with a public-session cleanup adapter and team_send_message wakes already-idle recipients through the public session synthetic API and leaves delivery to the mailbox injector.
+type TeamToolsContext = Pick<Plugin.Context, "location" | "tool"> &
+  Partial<Pick<Plugin.Context, "session" | "agent" | "model">>
+
+// shortcut: stock OpenCode 2.5.1 V2 exposes no plugin client (team_status concurrency is always zero); team_create reuses V1 createTeamCreateTool with public session/agent/model adapters and no tmux layout or V1 BackgroundManager notifications/concurrency, team_delete reuses V1 deleteTeam with a public-session cleanup adapter, and team_send_message wakes already-idle recipients through the public session synthetic API and leaves delivery to the mailbox injector.
 function buildTeamTools(
+  ctx: TeamToolsContext,
+  fullConfig: OhMyOpenCodeConfig,
   config: TeamModeConfig,
-  directory: string,
   gatingEnabled: boolean,
   wake: TeamLiveWakeContext | undefined,
 ): Info[] {
+  const directory = ctx.location.directory
   const gated = (name: string, definition: ToolDefinition) =>
     gatingEnabled ? withTeamGate(name, definition, config) : definition
   return [
+    toPreviewTool("team_create", gated("team_create", createV2TeamCreateTool(ctx, fullConfig, config)), directory),
     toPreviewTool(
       "team_list",
       createTeamListTool(config, undefined, { resolveProjectRoot: () => directory }),
@@ -163,11 +171,11 @@ function buildTeamTools(
 }
 
 export async function registerTeamTools(
-  ctx: Pick<Plugin.Context, "location" | "tool"> & Partial<Pick<Plugin.Context, "session" | "agent" | "model">>,
+  ctx: TeamToolsContext,
   config: OhMyOpenCodeConfig | undefined,
 ): Promise<Plugin.Cleanup | undefined> {
   const teamConfig = config?.team_mode
-  if (!teamConfig?.enabled || ctx.location.workspaceID) return
+  if (!config || !teamConfig?.enabled || ctx.location.workspaceID) return
   const disabled = new Set(config?.disabled_tools ?? [])
   const gatingEnabled = !config?.disabled_hooks?.includes("team-tool-gating")
   const wake: TeamLiveWakeContext | undefined =
@@ -178,13 +186,13 @@ export async function registerTeamTools(
           ...(ctx.agent === undefined ? {} : { agent: ctx.agent }),
           ...(ctx.model === undefined ? {} : { model: ctx.model }),
         }
-  const tools = buildTeamTools(teamConfig, ctx.location.directory, gatingEnabled, wake).filter(
-    ({ name }) => !disabled.has(name),
-  )
+  const tools = buildTeamTools(ctx, config, teamConfig, gatingEnabled, wake).filter(({ name }) => !disabled.has(name))
   if (tools.length === 0) return
 
   const registration = await ctx.tool.transform((editor) => {
     for (const tool of tools) editor.add(tool)
   })
-  return () => registration.dispose()
+  return cleanupWithTeamMemberSystemHook(ctx.session === undefined ? undefined : { session: ctx.session }, () =>
+    registration.dispose(),
+  )
 }

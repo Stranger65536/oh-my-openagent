@@ -13,6 +13,7 @@ import { getUltraworkMessage } from "../hooks/keyword-detector/ultrawork"
 import { hasInternalInitiatorMarker } from "../shared/internal-initiator-marker"
 import { log } from "../shared/logger"
 import { isSystemDirective, removeSystemReminders } from "../shared/system-directive"
+import { createKeywordSessionPolicy, type KeywordSessionKind } from "./keyword-session-policy"
 
 const ADMISSION_KEY = "oh-my-openagent.keyword-detector"
 const MAX_COMPACTION_SESSIONS = 256
@@ -114,6 +115,7 @@ export async function registerKeywordHooks(
   const defaultUltrawork = config.default_mode?.ultrawork
   const captures = new Map<string, Capture[]>()
   let active = true
+  const sessionPolicy = createKeywordSessionPolicy(ctx.session, () => active)
 
   function readContext(sessionID: SessionContext["sessionID"]) {
     return ctx.session.context({ sessionID }).catch((error: unknown) => {
@@ -129,7 +131,13 @@ export async function registerKeywordHooks(
     if (checkpoint && capture) return { checkpoint, capture }
   }
 
-  function replay(event: SessionContext, stored: Stored[], committed: ReturnType<typeof completedCapture>, render: boolean) {
+  function replay(
+    event: SessionContext,
+    stored: Stored[],
+    committed: ReturnType<typeof completedCapture>,
+    render: boolean,
+    sessionKind: KeywordSessionKind,
+  ) {
     const { sessionID, messages, model, agent } = event
     const origins = new Map<string, string | undefined>()
     // The first assistant after a user turn identifies the agent that handled it.
@@ -162,10 +170,16 @@ export async function registerKeywordHooks(
       if (!visible) continue
       const canUltrawork = !isPlannerAgent(originAgent) && (!render || !isPlannerAgent(agent))
       const admission = readAdmission(user.metadata, sessionID, user.id)
+      const admittedTypes =
+        admission === undefined
+          ? undefined
+          : sessionKind === "side"
+            ? admission.filter((type) => type === "ultrawork" || type === "hyperplan-ultrawork")
+            : admission
       const text = removeSystemReminders(user.text)
-      const detected = admission
+      const detected = admittedTypes
         ? detectKeywordsWithType(text, originAgent, model.id, disabled, enabled)
-            .filter(({ type }) => admission.includes(type) && (canUltrawork || type === "team"))
+            .filter(({ type }) => admittedTypes.includes(type) && (canUltrawork || type === "team"))
         : []
       const combo = detected.some(({ type }) => type === "hyperplan-ultrawork")
       const keywords = detected.filter(({ type, message }) =>
@@ -188,13 +202,16 @@ export async function registerKeywordHooks(
   async function shapeContext(event: SessionContext) {
     if (!active || isNonOmoAgent(event.agent)) return
     const { sessionID, messages, model, agent } = event
+    const sessionKind = await sessionPolicy.kind(String(sessionID))
+    if (!active || sessionKind === "child") return
     const shouldRead = captures.has(sessionID) || messages.some(({ role, id, metadata }) =>
       role === "user" && id && readAdmission(metadata, sessionID, id),
     )
     const stored = shouldRead ? await readContext(sessionID) : undefined
     if (!active) return
-    const restore = stored && replay(event, stored, completedCapture(sessionID, stored), true).restore
-    const systemAgent = (restore && !isPlannerAgent(agent) ? restore : undefined) ?? (defaultUltrawork ? "sisyphus" : undefined)
+    const restore = stored && replay(event, stored, completedCapture(sessionID, stored), true, sessionKind).restore
+    const defaultSystemAgent = defaultUltrawork && sessionKind === "main" ? "sisyphus" : undefined
+    const systemAgent = (restore && !isPlannerAgent(agent) ? restore : undefined) ?? defaultSystemAgent
     if (systemAgent && !event.system.some(({ text }) => text.includes("<ultrawork-mode>"))) {
       event.system.push({ type: "text", text: getUltraworkMessage(systemAgent, model.id) })
     }
@@ -209,7 +226,9 @@ export async function registerKeywordHooks(
     const running = stored.findLastIndex((message) => message.type === "compaction" && message.status === "running")
     if (running === -1) return
     const committed = completedCapture(sessionID, stored)
-    const { ultrawork } = replay(event, stored.slice(0, running), committed, false)
+    const sessionKind = await sessionPolicy.kind(String(sessionID))
+    if (!active) return
+    const { ultrawork } = replay(event, stored.slice(0, running), committed, false, sessionKind)
     const next = committed ? [committed.capture] : []
     if (ultrawork) next.push({ id: stored[running].id, originAgent: ultrawork })
     captures.delete(sessionID)
@@ -227,6 +246,7 @@ export async function registerKeywordHooks(
   async function dispose() {
     active = false
     captures.clear()
+    sessionPolicy.clear()
     stop.abort()
     const results = await Promise.allSettled([...registrations.map(async (registration) => registration.dispose()), deletions])
     const errors = results.flatMap((result) => result.status === "rejected" ? [result.reason] : [])
@@ -234,7 +254,7 @@ export async function registerKeywordHooks(
   }
 
   try {
-    registrations.push(await ctx.session.hook("prompt", (event) => {
+    registrations.push(await ctx.session.hook("prompt", async (event) => {
       const text = event.prompt.text
       if (!active || skipText(text)) return
       if (STOP_CONTINUATION_PATTERN.test(text)) {
@@ -242,8 +262,21 @@ export async function registerKeywordHooks(
         return
       }
       if (looksLikeSlashCommand(text)) return
-      const types = matchKeywordDetectors(removeSystemReminders(text), disabled, enabled).map(({ type }) => type)
+      const detectedTypes = matchKeywordDetectors(removeSystemReminders(text), disabled, enabled).map(
+        ({ type }) => type,
+      )
+      if (detectedTypes.length === 0) return
+      const sessionKind = await sessionPolicy.kind(String(event.sessionID))
+      if (sessionKind === "child") {
+        if (active) log("[opencode-v2] keyword hooks skipped child session guidance", { sessionID: event.sessionID })
+        return
+      }
+      const types =
+        sessionKind === "side"
+          ? detectedTypes.filter((type) => type === "ultrawork" || type === "hyperplan-ultrawork")
+          : detectedTypes
       if (types.length === 0) return
+      if (!active) return
       event.metadata = {
         ...event.metadata,
         [ADMISSION_KEY]: { sessionID: event.sessionID, messageID: event.messageID, types },
@@ -253,7 +286,9 @@ export async function registerKeywordHooks(
     registrations.push(await ctx.session.hook("compaction", captureCompaction))
     deletions = (async () => {
       for await (const event of ctx.event.subscribe({ types: ["session.deleted"], signal: stop.signal })) {
-        captures.delete(event.data.sessionID)
+        const sessionID = String(event.data.sessionID)
+        captures.delete(sessionID)
+        sessionPolicy.forget(sessionID)
       }
     })().catch((error: unknown) => {
       if (active) log("[opencode-v2] keyword hooks could not observe session deletion", { error: String(error) })

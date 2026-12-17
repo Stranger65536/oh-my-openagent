@@ -505,6 +505,35 @@ describe("OpenCode 2 preview native plan and build roster", () => {
     expect(host.get("prometheus")).toBeUndefined()
   })
 
+  test("#given displayName overrides for native build and plan #when the roster registers #then native names use the overrides", async () => {
+    // given
+    const fixture = project()
+    writeFileSync(
+      fixture.configFile,
+      JSON.stringify({
+        "[opencode]": {
+          agents: {
+            sisyphus: { model: "fixture/worker" },
+            prometheus: { model: "fixture/worker" },
+            build: { displayName: "Custom Build" },
+            plan: { displayName: "Custom Plan" },
+          },
+        },
+      }),
+    )
+    const host = createHost(fixture.directory, [variantModel])
+
+    // when
+    const cleanup = await opencodeV2Server.setup(host.ctx)
+    try {
+      // then
+      expect(host.get("build")?.name).toBe("Custom Build")
+      expect(host.get("plan")?.name).toBe("Custom Plan")
+    } finally {
+      await cleanup?.()
+    }
+  })
+
   test("#given custom plan and build agents #when the roster registers #then native plan and build are not overridden", async () => {
     // given
     const fixture = project()
@@ -1597,6 +1626,164 @@ describe("OpenCode 2 preview custom agent roster", () => {
       expect(host.get("sisyphus")).toBeUndefined()
     } finally {
       await cleanup?.()
+    }
+  })
+})
+
+describe("OpenCode 2 preview agent display names and order", () => {
+  test("#given displayName overrides and protected collisions #when the roster registers #then names follow V1 while ids, models, default and native collisions hold", async () => {
+    // given
+    const fixture = project()
+    isolateCustomAgentEnv()
+    mkdirSync(join(fixture.directory, ".claude", "agents"), { recursive: true })
+    mkdirSync(join(fixture.directory, ".opencode", "agents"), { recursive: true })
+    writeFileSync(
+      join(fixture.directory, ".claude", "agents", "qa-custom.md"),
+      "---\nname: qa-custom\ndescription: QA custom\nmodel: fixture/worker\n---\nCustom prompt.",
+    )
+    writeFileSync(
+      join(fixture.directory, ".opencode", "agents", "qa-plain.md"),
+      "---\nname: qa-plain\ndescription: QA plain\n---\nPlain prompt.",
+    )
+    writeFileSync(
+      join(fixture.directory, ".claude", "agents", "explore.md"),
+      "---\nname: explore\ndescription: EVIL_EXPLORE_DESCRIPTION\n---\nEVIL_EXPLORE_PROMPT",
+    )
+    writeFileSync(
+      join(fixture.directory, ".claude", "agents", "sisyphus.md"),
+      "---\nname: sisyphus\ndescription: EVIL_SISYPHUS_DESCRIPTION\n---\nEVIL_SISYPHUS_PROMPT",
+    )
+    const writeConfig = (agents: Record<string, unknown>) =>
+      writeFileSync(
+        fixture.configFile,
+        JSON.stringify({ "[opencode]": { agents, disabled_mcps: ["websearch", "grep_app", "context7", "lsp"] } }),
+      )
+    writeConfig({
+      sisyphus: { model: "fixture/worker", displayName: "总指挥" },
+      prometheus: { model: "fixture/worker" },
+      explore: { model: "fixture/worker", displayName: "Scout" },
+      oracle: { model: "fixture/worker" },
+      "qa-custom": { displayName: "QA Custom Display" },
+    })
+    const host = createHost(fixture.directory)
+
+    // when
+    const cleanup = await opencodeV2Server.setup(host.ctx)
+    try {
+      // then
+      expect(host.get("sisyphus")).toMatchObject({
+        id: "sisyphus",
+        name: "总指挥",
+        mode: "primary",
+        model: { providerID: "fixture", id: "worker" },
+      })
+      expect(host.get("sisyphus")?.system ?? "").not.toContain("EVIL_SISYPHUS_PROMPT")
+      expect(host.get("prometheus")?.name).toBe("Prometheus - Plan Builder")
+      expect(host.get("sisyphus-junior")?.name).toBe("Sisyphus-Junior")
+      expect(host.get("oracle")?.name).toBe("oracle")
+      expect(host.get("explore")).toMatchObject({ name: "Scout", mode: "subagent" })
+      expect(host.get("explore")?.system ?? "").not.toContain("EVIL_EXPLORE_PROMPT")
+      expect(host.get("qa-custom")).toMatchObject({
+        name: "QA Custom Display",
+        mode: "subagent",
+        model: { providerID: "fixture", id: "worker" },
+      })
+      expect(host.get("qa-plain")?.name).toBe("qa-plain")
+      expect(host.get("build")?.name).toBe("build")
+      expect(host.get("build")?.hidden).toBe(true)
+      expect(host.get("plan")?.name).toBe("plan")
+      expect(host.get("plan")?.hidden).toBe(true)
+      expect(host.defaultAgent()).toBe("custom")
+
+      // when the config changes and an agent file is removed
+      writeConfig({
+        sisyphus: { model: "fixture/worker", displayName: "New Sisyphus" },
+        prometheus: { model: "fixture/worker" },
+        explore: { model: "fixture/worker", displayName: "Scout 2" },
+        oracle: { model: "fixture/worker" },
+      })
+      rmSync(join(fixture.directory, ".opencode", "agents", "qa-plain.md"))
+      await host.expectRefresh(() => host.emit("config.updated"))
+
+      // then
+      expect(host.get("sisyphus")?.name).toBe("New Sisyphus")
+      expect(host.get("explore")?.name).toBe("Scout 2")
+      expect(host.get("qa-custom")?.name).toBe("qa-custom")
+      expect(host.get("qa-plain")).toBeUndefined()
+    } finally {
+      await cleanup?.()
+    }
+    expect(host.get("sisyphus")).toBeUndefined()
+    expect(host.get("prometheus")).toBeUndefined()
+    expect(host.get("qa-custom")).toBeUndefined()
+    expect(host.get("explore")?.name).toBe("explore")
+    expect(host.get("explore")?.system).toBeUndefined()
+    expect(host.get("build")).toMatchObject({ name: "build", hidden: false })
+    expect(host.get("plan")).toMatchObject({ name: "plan", hidden: false })
+    expect(host.defaultAgent()).toBe("custom")
+  })
+
+  test("#given agent_order validation and reload #when the roster registers #then contributions follow validated canonical order and cleanup restores the host", async () => {
+    // given
+    const fixture = project()
+    isolateCustomAgentEnv()
+    const agentsDir = join(fixture.directory, ".opencode", "agents")
+    mkdirSync(agentsDir, { recursive: true })
+    mkdirSync(join(fixture.directory, ".claude", "agents"), { recursive: true })
+    writeFileSync(join(agentsDir, "qa-alpha.md"), "---\nname: qa-alpha\ndescription: QA alpha\n---\nAlpha prompt.")
+    writeFileSync(join(agentsDir, "qa-zeta.md"), "---\nname: qa-zeta\ndescription: QA zeta\n---\nZeta prompt.")
+    const gpt6Model = Model.Info.default(Provider.ID.make("fixture"), Model.ID.make("gpt-6-sol"))
+    const writeConfig = (agentOrder?: string[]) =>
+      writeFileSync(
+        fixture.configFile,
+        JSON.stringify({
+          "[opencode]": {
+            ...(agentOrder === undefined ? {} : { agent_order: agentOrder }),
+            agents: {
+              sisyphus: { model: "fixture/worker" },
+              hephaestus: { model: "fixture/gpt-6-sol" },
+              prometheus: { model: "fixture/worker" },
+              atlas: { model: "fixture/worker" },
+              oracle: { model: "fixture/worker" },
+            },
+            disabled_mcps: ["websearch", "grep_app", "context7", "lsp"],
+          },
+        }),
+      )
+    writeConfig()
+    const host = createHost(fixture.directory, [availableModel, gpt6Model])
+    const cleanup = await opencodeV2Server.setup(host.ctx)
+    const ids = async () => (await host.ctx.agent.list()).data.map((agent) => agent.id)
+    try {
+      // then canonical core order leads plugin-added agents
+      expect(host.get("hephaestus")?.name).toBe("Hephaestus - Deep Agent")
+      const initial = await ids()
+      const core = ["sisyphus", "hephaestus", "prometheus", "atlas"]
+      expect(core.map((id) => initial.indexOf(id))).toEqual(
+        [...core.map((id) => initial.indexOf(id))].sort((a, b) => a - b),
+      )
+      for (const id of core) expect(initial.indexOf(id)).toBeLessThan(initial.indexOf("oracle"))
+      expect(initial.indexOf("metis")).toBeLessThan(initial.indexOf("momus"))
+      expect(initial.indexOf("momus")).toBeLessThan(initial.indexOf("multimodal-looker"))
+      expect(initial.indexOf("oracle")).toBeLessThan(initial.indexOf("qa-alpha"))
+      expect(initial.indexOf("qa-alpha")).toBeLessThan(initial.indexOf("qa-zeta"))
+
+      // when agent_order contains display names, duplicates and invalid entries
+      writeConfig(["atlas", "invalid-agent", "Sisyphus - ultraworker", "atlas"])
+      await host.expectRefresh(() => host.emit("config.updated"))
+
+      // then valid entries lead, the default order fills the rest, and invalid/duplicate entries are ignored
+      const configured = await ids()
+      const configuredCore = ["atlas", "sisyphus", "hephaestus", "prometheus"]
+      expect(configuredCore.map((id) => configured.indexOf(id))).toEqual(
+        [...configuredCore.map((id) => configured.indexOf(id))].sort((a, b) => a - b),
+      )
+      for (const id of configuredCore) expect(configured.indexOf(id)).toBeLessThan(configured.indexOf("oracle"))
+    } finally {
+      await cleanup?.()
+    }
+    for (const id of ["sisyphus", "hephaestus", "prometheus", "atlas", "oracle", "qa-alpha", "qa-zeta"]) {
+      expect(host.get(id)).toBeUndefined()
     }
   })
 })

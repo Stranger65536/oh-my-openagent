@@ -4,9 +4,12 @@ import { OPENCODE_V2_NOTICE_DURATION_MS, OPENCODE_V2_NOTICE_MESSAGE, OPENCODE_V2
 import { createChildPickerCommand } from "./tui-child-picker"
 import { subscribeToSessionToasts } from "./tui-notifications"
 import { createPickerInvocations } from "./tui-picker-invocation"
+import { createSideCloseCommand } from "./tui-side-close"
 import { createSideEscapeCommand } from "./tui-side-escape"
 import { createSidePickerCommand } from "./tui-side-picker"
 import { createSideSessionCommands } from "./tui-side-session"
+import { registerTuiStartupHooks } from "./tui-startup"
+import { createTuiStartupToastGate } from "./tui-startup-toast-queue"
 import { createPanelCommand, registerTuiSlots, OMO_PANEL } from "./tui-view"
 
 type NoticeToast = {
@@ -39,7 +42,8 @@ export const opencodeV2Tui = Plugin.define({
     const solid = await import("@opentui/solid")
     const directory = context.location?.directory ?? context.data.location.default().directory
     const { validatePluginConfig } = await import("../config/validate")
-    const sidebarEnabled = validatePluginConfig(directory).config.tui?.sidebar?.enabled !== false
+    const config = validatePluginConfig(directory).config
+    const sidebarEnabled = config.tui?.sidebar?.enabled !== false
     const activation = new AbortController()
     const isActive = () => !activation.signal.aborted
     let routeGeneration = 0
@@ -67,14 +71,20 @@ export const opencodeV2Tui = Plugin.define({
       createChildPickerCommand(context, activation.signal, () => beginPicker("child")),
       createSidePickerCommand(context, activation.signal, () => beginPicker("side"), sideEscape.reset),
       ...createSideSessionCommands(context, isActive, () => routeGeneration),
+      createSideCloseCommand(context, { isActive, routeGeneration: () => routeGeneration }),
       sideEscape.command,
     ]
+    const startupToast = createTuiStartupToastGate(context.ui.toast, {
+      delayMs: OPENCODE_V2_NOTICE_DURATION_MS + 250,
+    })
     // Slash autocomplete has its own input mode and only lists reachable commands.
     context.keymap.layer(() => ({ mode: "global", commands }))
     const disposers = [
       stopRouteObserver,
+      registerTuiStartupHooks(context, config, { directory, toast: startupToast }),
       ...registerTuiSlots(context, solid, sidebarEnabled, directory, !context.location?.workspaceID),
       ...subscribeToSessionToasts(context, isActive),
+      startupToast.dispose,
     ]
 
     return () => {

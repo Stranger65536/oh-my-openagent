@@ -30,6 +30,7 @@ export const OMO_V2_PLUGIN_TOOL_NAMES: ReadonlySet<string> = new Set([
   "team_shutdown_request",
   "team_approve_shutdown",
   "team_reject_shutdown",
+  "team_create",
   "team_delete",
 ])
 

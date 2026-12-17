@@ -45,8 +45,8 @@ const lifecycleDeps = {
   rejectShutdown: rejectShutdownMock,
 }
 
-function createTeamCreateToolForTest() {
-  return createTeamCreateTool(config, mockClient, backgroundManager, undefined, undefined, lifecycleDeps)
+function createTeamCreateToolForTest(executorConfig?: Parameters<typeof createTeamCreateTool>[4]) {
+  return createTeamCreateTool(config, mockClient, backgroundManager, undefined, executorConfig, lifecycleDeps)
 }
 
 function parseToolResult<TValue>(value: ToolResult): TValue {
@@ -78,6 +78,26 @@ describe("team lifecycle tools", () => {
       expect.anything(),
       "lead-session",
       expect.objectContaining({ client: mockClient }),
+      config,
+      backgroundManager,
+      undefined,
+      { callerAgentTypeId: undefined, parentMessageID: expect.any(String) },
+    )
+  })
+
+  test("team_create forwards executor availableModelsCatalog into the createTeamRun context", async () => {
+    // given
+    const availableModelsCatalog = new Set(["openai/gpt-6.3-astra"])
+    const teamCreateTool = createTeamCreateToolForTest({ availableModelsCatalog })
+
+    // when
+    await teamCreateTool.execute({ inline_spec: createSpec() }, createToolContext("lead-session"))
+
+    // then
+    expect(createTeamRunMock).toHaveBeenCalledWith(
+      expect.anything(),
+      "lead-session",
+      expect.objectContaining({ availableModelsCatalog }),
       config,
       backgroundManager,
       undefined,

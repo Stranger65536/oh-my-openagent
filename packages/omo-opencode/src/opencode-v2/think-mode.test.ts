@@ -446,6 +446,54 @@ describe("OpenCode 2 preview think mode", () => {
     }
   })
 
+  test("requires the matching provider in the model catalog", async () => {
+    const { host, cleanup } = await setup()
+    try {
+      await host.admit("think about this")
+      host.setCatalog([catalogModel("base", { provider: "other", variants: ["high"] })])
+      expect(await host.resolve(ref())).toEqual(ref())
+
+      host.setCatalog([catalogModel("base", { provider: "fixture", variants: ["high"] })])
+      expect(await host.resolve(ref())).toEqual(ref("base", "high"))
+    } finally {
+      await cleanup?.()
+    }
+  })
+
+  test("preserves runtime max through think and plain turns", async () => {
+    const { host, cleanup } = await setup()
+    try {
+      await host.admit("think with runtime max")
+      expect(await host.resolve(ref("base", "max"))).toEqual(ref("base", "max"))
+
+      await host.admit("plain with runtime max")
+      expect(await host.resolve(ref("base", "max"))).toEqual(ref("base", "max"))
+    } finally {
+      await cleanup?.()
+    }
+  })
+
+  test("does not clear an explicit session or agent max variant selected after think mode", async () => {
+    const { host, cleanup } = await setup()
+    try {
+      await host.admit("think about this")
+      expect(await host.resolve(ref())).toEqual(ref("base", "high"))
+
+      host.setSessionModel(sessionA, ref("base", "max"))
+      await host.admit("plain follow-up")
+      expect(await host.resolve(ref("base", "max"))).toEqual(ref("base", "max"))
+
+      host.setSessionModel(sessionA, undefined)
+      await host.admit("think again")
+      expect(await host.resolve(ref())).toEqual(ref("base", "high"))
+      host.setAgentModel(agentID, ref("base", "max"))
+      await host.admit("plain follow-up")
+      expect(await host.resolve(ref("base", "max"))).toEqual(ref("base", "max"))
+    } finally {
+      await cleanup?.()
+    }
+  })
+
   test("does not clear an explicit variant selected after think mode", async () => {
     const { host, cleanup } = await setup()
     try {

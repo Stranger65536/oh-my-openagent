@@ -19,6 +19,7 @@ import {
   type Contribution,
 } from "./native-agent-roster"
 import { contribution } from "./roster-contribution"
+import { nativeDisplayNameOverride, orderRosterEntries, resolveRosterDisplayName } from "./roster-ordering"
 
 export async function buildAgentRoster(
   ctx: Plugin.Context,
@@ -90,8 +91,9 @@ export async function buildAgentRoster(
         config.agents?.plan as Record<string, unknown> | undefined,
       )
       const rawModel = typeof demoteConfig.model === "string" ? demoteConfig.model : undefined
+      const planDisplayName = nativeDisplayNameOverride("plan", config.agents)
       if (rawModel === undefined) {
-        planContribution = planDemotionContribution(nativePlan, demoteConfig, undefined)
+        planContribution = planDemotionContribution(nativePlan, demoteConfig, undefined, planDisplayName)
       } else {
         const variant =
           typeof demoteConfig.reasoning === "string"
@@ -100,11 +102,11 @@ export async function buildAgentRoster(
               ? demoteConfig.variant
               : undefined
         const model = resolvePlanModel(rawModel, variant, enabled)
-        if (model) planContribution = planDemotionContribution(nativePlan, demoteConfig, model)
+        if (model) planContribution = planDemotionContribution(nativePlan, demoteConfig, model, planDisplayName)
         else log("[opencode-v2] plan model is unavailable; skipping plan demotion", { model: rawModel })
       }
     }
-    buildContribution = hiddenBuildContribution(nativeBuild)
+    buildContribution = hiddenBuildContribution(nativeBuild, nativeDisplayNameOverride("build", config.agents))
   }
 
   const customAgents = await resolveCustomAgents({
@@ -114,9 +116,10 @@ export async function buildAgentRoster(
     disabledAgentNames: new Set(disabled.map((name) => name.toLowerCase())),
   })
   const rosterAgents = { ...agents, ...customAgents }
+  const orderedRoster = orderRosterEntries(Object.entries(rosterAgents), config.agent_order, config.agents)
   let sisyphusRegistered = false
   let prometheusRegistered = false
-  const contributions = Object.entries(rosterAgents).flatMap(([id, agent]) => {
+  const contributions = orderedRoster.flatMap(([id, agent]) => {
     if (!agent || agent.disable) return []
     const selection = agent.model ?? defaultModel
     // V2 would substitute a different model if the selected one disappears.
@@ -146,6 +149,7 @@ export async function buildAgentRoster(
         },
         config.disabled_tools ?? [],
         prometheusMdOnlyGuardActive,
+        resolveRosterDisplayName(id, config.agents),
       ),
     ]
   })

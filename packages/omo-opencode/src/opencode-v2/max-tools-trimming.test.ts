@@ -53,6 +53,7 @@ const EXPECTED_REMAINING_SORTED = [
   "monitor_start",
   "monitor_stop",
   "team_approve_shutdown",
+  "team_create",
   "team_delete",
   "team_list",
   "team_reject_shutdown",
@@ -170,12 +171,12 @@ describe("OpenCode 2 preview max_tools trimming policy", () => {
     const tools = [...NATIVE_TOOL_NAMES, ...OMO_V2_PLUGIN_TOOL_NAMES].map((name) => ({ id: name, name }))
 
     const cap17Removed = selectToolIdsToRemove(tools, 17)
-    expect(cap17Removed).toEqual([...EXPECTED_REMOVED_LOW_PRIORITY, "create_goal"])
+    expect(cap17Removed).toEqual([...EXPECTED_REMOVED_LOW_PRIORITY, "create_goal", "get_goal"])
 
     const cap10Removed = selectToolIdsToRemove(tools, 10)
-    expect(cap10Removed).toEqual([...EXPECTED_REMOVED_LOW_PRIORITY, ...EXPECTED_REMAINING_SORTED.slice(0, 8)])
+    expect(cap10Removed).toEqual([...EXPECTED_REMOVED_LOW_PRIORITY, ...EXPECTED_REMAINING_SORTED.slice(0, 9)])
     expect(new Set([...OMO_V2_PLUGIN_TOOL_NAMES].filter((name) => !cap10Removed.includes(name)))).toEqual(
-      new Set(EXPECTED_REMAINING_SORTED.slice(8)),
+      new Set(EXPECTED_REMAINING_SORTED.slice(9)),
     )
   })
 
@@ -253,9 +254,9 @@ describe("OpenCode 2 preview max_tools trimming registration", () => {
     expect(first.get("look_at")).toBeUndefined()
     expect(first.get("create_goal")).toBeUndefined()
     expect(first.get("team_approve_shutdown")).toBeUndefined()
-    for (const name of EXPECTED_REMAINING_SORTED.slice(8)) expect(first.has(name)).toBe(true)
+    for (const name of EXPECTED_REMAINING_SORTED.slice(9)) expect(first.has(name)).toBe(true)
     for (const name of NATIVE_TOOL_NAMES) expect(first.has(name)).toBe(true)
-    expect(pluginNamesFrom(host)).toEqual([...EXPECTED_REMAINING_SORTED.slice(8)])
+    expect(pluginNamesFrom(host)).toEqual([...EXPECTED_REMAINING_SORTED.slice(9)])
     expect([...second.keys()].sort()).toEqual([...first.keys()].sort())
   })
 
@@ -284,7 +285,7 @@ describe("OpenCode 2 preview max_tools trimming registration", () => {
     expect(names).toHaveLength(10)
     for (const name of disabled) expect(host.snapshot().has(name)).toBe(false)
     expect(names).toEqual([
-      "team_approve_shutdown",
+      "team_create",
       "team_delete",
       "team_list",
       "team_reject_shutdown",

@@ -27,7 +27,9 @@ function getConfiguredModel(entry: string | { model: string } | undefined): stri
 
 export async function resolveCategoryExecution(
   args: DelegateTaskArgs | { category: string },
-  executorCtx: ExecutorContext | Partial<Pick<ExecutorContext, "client" | "userCategories" | "sisyphusJuniorModel">>,
+  executorCtx:
+    | ExecutorContext
+    | Partial<Pick<ExecutorContext, "client" | "userCategories" | "sisyphusJuniorModel" | "availableModelsCatalog">>,
   inheritedModel: string | undefined,
   systemDefaultModel: string | undefined,
 ): Promise<CategoryResolutionResult> {
@@ -60,7 +62,7 @@ export async function resolveCategoryExecution(
     }
   }
 
-  const availableModels = await getAvailableModelsForDelegateTask(client)
+  const availableModels = await getAvailableModelsForDelegateTask(client, executorCtx.availableModelsCatalog)
 
   const resolved = resolveCategoryConfig(categoryName, {
     userCategories,

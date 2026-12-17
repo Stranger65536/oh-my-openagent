@@ -145,6 +145,7 @@ export function createTeamCreateTool(
           manager: bgMgr,
           directory: projectRoot,
           userCategories: executorConfig?.userCategories,
+          availableModelsCatalog: executorConfig?.availableModelsCatalog,
           sisyphusJuniorModel: executorConfig?.sisyphusJuniorModel,
           agentOverrides: executorConfig?.agentOverrides,
           claudeCodeAgentsEnabled: executorConfig?.claudeCodeAgentsEnabled,
