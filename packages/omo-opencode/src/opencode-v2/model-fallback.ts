@@ -5,6 +5,44 @@ import { createModelFallbackController } from "./model-fallback-controller"
 import { resolveFallbackPolicy } from "./model-fallback-policy"
 import { readRosterConfig } from "./register-agents"
 
+const PROGRESS_EVENTS = [
+  "session.step.started",
+  "session.step.first-token",
+  "session.step.streamed",
+  "session.step.ended",
+  "session.step.failed",
+  "session.text.started",
+  "session.text.delta",
+  "session.text.ended",
+  "session.reasoning.started",
+  "session.reasoning.delta",
+  "session.reasoning.ended",
+  "session.tool.input.started",
+  "session.tool.input.delta",
+  "session.tool.input.ended",
+  "session.tool.called",
+  "session.tool.durable",
+  "session.tool.progress",
+  "session.tool.success",
+  "session.tool.failed",
+  "session.compaction.started",
+  "session.compaction.ended",
+  "session.compaction.failed",
+] as const
+const PROGRESS_EVENT_SET = new Set<string>(PROGRESS_EVENTS)
+const WATCHED_EVENTS = [
+  "session.created",
+  "session.execution.started",
+  "session.execution.succeeded",
+  "session.execution.failed",
+  "session.execution.interrupted",
+  "session.inbox.delivered",
+  "session.model.selected",
+  "session.deleted",
+  "session.idle",
+  ...PROGRESS_EVENTS,
+] as const
+
 export async function registerModelFallback(
   ctx: Plugin.Context,
   hookConfig: OhMyOpenCodeConfig | undefined,
@@ -18,6 +56,7 @@ export async function registerModelFallback(
     return result.valid ? result.config : undefined
   }
   let active = true
+  let disposed = false
   const controller = createModelFallbackController({ ctx, readConfig, isActive: () => active })
   const registrations: Array<{ dispose(): unknown }> = []
   const stop = new AbortController()
@@ -47,16 +86,25 @@ export async function registerModelFallback(
         }
       }),
     )
+    registrations.push(
+      await ctx.session.hook("prompt", async (event) => {
+        if (!active) return
+        try {
+          await controller.handlePrompt(event.sessionID)
+        } catch {
+          if (active) log("[opencode-v2] could not evaluate the runtime fallback watchdog prompt")
+        }
+      }),
+    )
+    registrations.push(
+      await ctx.session.hook("experimental.idle", (event) => {
+        if (!active) return
+        controller.handleProgress(event.sessionID, "experimental.idle")
+      }),
+    )
     watching = (async () => {
       for await (const event of ctx.event.subscribe({
-        types: [
-          "session.execution.succeeded",
-          "session.execution.failed",
-          "session.execution.interrupted",
-          "session.inbox.delivered",
-          "session.model.selected",
-          "session.deleted",
-        ],
+        types: [...WATCHED_EVENTS],
         signal: stop.signal,
       })) {
         if (stop.signal.aborted) return
@@ -67,8 +115,21 @@ export async function registerModelFallback(
         ) {
           continue
         }
+        if (event.type === "session.created") {
+          const sessionID = event.data?.sessionID
+          const parentID = event.data?.parentID
+          if (typeof sessionID === "string") {
+            controller.observeSessionCreated(sessionID, typeof parentID === "string" ? parentID : undefined)
+          }
+          continue
+        }
         const sessionID = "sessionID" in event.data ? event.data.sessionID : undefined
-        if (typeof sessionID === "string") controller.handleLifecycle(event.type, sessionID)
+        if (typeof sessionID !== "string") continue
+        if (event.type === "session.idle" || PROGRESS_EVENT_SET.has(event.type)) {
+          controller.handleProgress(sessionID, event.type)
+          continue
+        }
+        controller.handleLifecycle(event.type, sessionID)
       }
     })()
       .catch(() => {
@@ -85,6 +146,8 @@ export async function registerModelFallback(
   }
 
   return async () => {
+    if (disposed) return
+    disposed = true
     active = false
     stop.abort()
     controller.clear()

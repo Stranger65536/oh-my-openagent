@@ -11,6 +11,7 @@ import {
   type StoredMessage,
   type StoredUser,
 } from "./continuation-guards"
+import { createContinuationStopState, type ContinuationStopState } from "./continuation-stop-state"
 import {
   extractNativeTodos,
   formatTodoLines,
@@ -18,9 +19,17 @@ import {
   visibleMessagesBeforeRevert,
   type NativeTodo,
 } from "./native-todos"
+import { ULW_EXECUTE_TEMPLATE_MARKER } from "./ulw-execute-prompt"
 
 const MAX_TRACKED_SESSIONS = 256
 const HOOK_NAME = "todo-continuation"
+
+function isUlwExecuteWorkPrompt(text: string): boolean {
+  return (
+    /^\s*\/ulw-execute(?:\s|$)/i.test(text) ||
+    (text.includes("<session-context>") && text.includes(ULW_EXECUTE_TEMPLATE_MARKER))
+  )
+}
 
 function lastAssistantAgentSkip(messages: readonly StoredMessage[]): boolean {
   for (let index = messages.length - 1; index >= 0; index--) {
@@ -48,7 +57,15 @@ function findStoredStopAfterLatestTodo(messages: readonly StoredMessage[]): Stor
     }
   }
   if (todoIndex < 0) return undefined
-  for (let index = todoIndex + 1; index < messages.length; index++) {
+  let workStartIndex = todoIndex
+  for (let index = messages.length - 1; index > todoIndex; index--) {
+    const message = messages[index]
+    if (message.type === "user" && isUlwExecuteWorkPrompt(message.text)) {
+      workStartIndex = index
+      break
+    }
+  }
+  for (let index = workStartIndex + 1; index < messages.length; index++) {
     const message = messages[index]
     if (message.type !== "user") continue
     if (isLiteralStopContinuation(message.text)) return message
@@ -71,12 +88,12 @@ ${lines.join("\n")}`
 export async function registerTodoContinuation(
   ctx: Pick<Plugin.Context, "location" | "session" | "event">,
   config: OhMyOpenCodeConfig | undefined,
+  stoppedSessions: ContinuationStopState = createContinuationStopState(),
 ): Promise<Plugin.Cleanup | undefined> {
   if (!config || config.disabled_hooks?.includes("todo-continuation-enforcer") || ctx.location.workspaceID) return
 
   const inFlight = new Set<string>()
   const deletedSessions = new Set<string>()
-  const stoppedSessions = new Set<string>()
   let active = true
   const stop = new AbortController()
   const registrations: Array<{ dispose(): Promise<void> }> = []
@@ -130,7 +147,7 @@ export async function registerTodoContinuation(
 
     const storedStop = findStoredStopAfterLatestTodo(visibleMessages)
     if (storedStop !== undefined) {
-      rememberBounded(stoppedSessions, sessionID, MAX_TRACKED_SESSIONS)
+      stoppedSessions.stop(sessionID)
       logSkip(sessionID, "stop-continuation", { messageID: String(storedStop.id) })
       return
     }
@@ -190,7 +207,7 @@ export async function registerTodoContinuation(
         const sessionID = event.data.sessionID
         if (typeof sessionID !== "string" || sessionID.length === 0) continue
         rememberBounded(deletedSessions, sessionID, MAX_TRACKED_SESSIONS)
-        stoppedSessions.delete(sessionID)
+        stoppedSessions.clear(sessionID)
       }
     } catch (error) {
       if (active && !stop.signal.aborted) {
@@ -203,7 +220,7 @@ export async function registerTodoContinuation(
     active = false
     inFlight.clear()
     deletedSessions.clear()
-    stoppedSessions.clear()
+    stoppedSessions.clearAll()
     stop.abort()
     const results = await Promise.allSettled([
       ...registrations.splice(0).map(async (registration) => registration.dispose()),
@@ -220,9 +237,15 @@ export async function registerTodoContinuation(
         const sessionID = String(event.sessionID)
         if (deletedSessions.has(sessionID)) return
         const text = event.prompt?.text
-        if (typeof text !== "string" || !isLiteralStopContinuation(text)) return
-        rememberBounded(stoppedSessions, sessionID, MAX_TRACKED_SESSIONS)
-        log(`[opencode-v2] ${HOOK_NAME} stopped session after literal stop-continuation prompt`, { sessionID })
+        if (typeof text !== "string") return
+        if (isLiteralStopContinuation(text)) {
+          stoppedSessions.stop(sessionID)
+          log(`[opencode-v2] ${HOOK_NAME} stopped session after literal stop-continuation prompt`, { sessionID })
+          return
+        }
+        if (isUlwExecuteWorkPrompt(text) && stoppedSessions.clear(sessionID)) {
+          log(`[opencode-v2] ${HOOK_NAME} cleared stop state after ulw-execute work prompt`, { sessionID })
+        }
       }),
     )
     registrations.push(

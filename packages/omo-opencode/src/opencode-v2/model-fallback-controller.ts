@@ -5,6 +5,8 @@ import type { ModelFallbackDeps } from "./model-fallback-deps"
 import { requestKey, resolveFallbackPolicy } from "./model-fallback-policy"
 import { resolveFallbackPrimary } from "./model-fallback-resolve"
 import { handleFallbackRetry } from "./model-fallback-retry"
+import { createRuntimeFallbackTimeout } from "./runtime-fallback-timeout"
+import type { WatchdogClock } from "./runtime-fallback-watchdog"
 import { resetCappedAttempts, resetToPrimary, type SessionFallbackState } from "./runtime-fallback-state"
 
 export const MAX_TRACKED_SESSIONS = 256
@@ -17,6 +19,9 @@ export type ModelFallbackController = {
   handleRetry(event: Parameters<typeof handleFallbackRetry>[1]): Promise<void>
   resolvePrimary(event: Parameters<typeof resolveFallbackPrimary>[1]): Promise<void>
   handleLifecycle(type: string, sessionID: string): void
+  handleProgress(sessionID: string, reason?: string): void
+  handlePrompt(sessionID: string): Promise<void>
+  observeSessionCreated(sessionID: string, parentID: string | undefined): void
   clearSession(sessionID: string): void
   clear(): void
 }
@@ -26,11 +31,21 @@ export function createModelFallbackController(options: {
   readConfig: () => OhMyOpenCodeConfig | undefined
   isActive: () => boolean
   now?: () => number
+  clock?: WatchdogClock
 }): ModelFallbackController {
   const { ctx, readConfig, isActive } = options
   const { directory } = ctx.location
   const fallbackStates = new Map<string, SessionFallbackState>()
   const requestKinds = new Map<string, "primary" | "other">()
+  const timeout = createRuntimeFallbackTimeout({
+    ctx,
+    readConfig,
+    isActive,
+    fallbackStates,
+    storeState,
+    clearRequestKinds,
+    ...(options.clock ? { clock: options.clock } : {}),
+  })
 
   function clearRequestKinds(sessionID: string) {
     const prefix = `${sessionID}\0`
@@ -40,6 +55,7 @@ export function createModelFallbackController(options: {
   }
 
   function clearSession(sessionID: string) {
+    timeout.clearSession(sessionID)
     fallbackStates.delete(sessionID)
     clearRequestKinds(sessionID)
   }
@@ -63,10 +79,16 @@ export function createModelFallbackController(options: {
     storeState,
     clearSession,
     clearRequestKinds,
+    armFallbackTimeout: timeout.armFallbackTimeout,
+    cancelWatchdog: timeout.cancelWatchdog,
   }
 
   function handleLifecycle(type: string, sessionID: string) {
     if (!isActive()) return
+    if (type === "session.deleted") timeout.forgetSession(sessionID)
+    else if (type === "session.execution.started" || type === "session.inbox.delivered") {
+      timeout.cancelTimeoutWatchdog(sessionID, type)
+    } else timeout.cancelWatchdog(sessionID, type)
     const state = fallbackStates.get(sessionID)
     const policy = resolveFallbackPolicy(readConfig())
     if (type === "session.deleted" || policy?.mode !== "runtime") {
@@ -112,10 +134,14 @@ export function createModelFallbackController(options: {
     handleRetry: (event) => handleFallbackRetry(deps, event),
     resolvePrimary: (event) => resolveFallbackPrimary(deps, event),
     handleLifecycle,
+    handleProgress: (sessionID, reason) => timeout.handleProgress(sessionID, reason),
+    handlePrompt: (sessionID) => timeout.handlePrompt(sessionID),
+    observeSessionCreated: (sessionID, parentID) => timeout.observeSessionCreated(sessionID, parentID),
     clearSession,
     clear() {
       fallbackStates.clear()
       requestKinds.clear()
+      timeout.clear()
     },
   }
 }

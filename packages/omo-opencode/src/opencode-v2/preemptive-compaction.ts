@@ -3,20 +3,17 @@ import type { OhMyOpenCodeConfig } from "../config"
 import { isCompactionAgent } from "../shared/compaction-marker"
 import { errorType } from "../shared/error-type"
 import { log } from "../shared/logger"
-import {
-  hasReachedPreemptiveThreshold,
-  PREEMPTIVE_COMPACTION_COOLDOWN_MS,
-  rememberPreemptiveSession,
-  windowInputTokens,
-} from "./preemptive-compaction-policy"
-import type { PreemptiveModelRef, PreemptiveSessionState } from "./preemptive-compaction-policy"
+import { createPreemptiveCompactionMonitor } from "./preemptive-compaction-monitor"
+import { PREEMPTIVE_COMPACTION_COOLDOWN_MS, rememberPreemptiveSession } from "./preemptive-compaction-policy"
+import type { PreemptiveSessionState } from "./preemptive-compaction-policy"
+import { runPreemptiveCompactionTrigger } from "./preemptive-compaction-trigger"
 
 const logTag = "[opencode-v2] preemptive compaction"
 
 type SessionID = Parameters<Plugin.Context["session"]["compact"]>[0]["sessionID"]
 
-function rememberSession(sessions: Map<string, PreemptiveSessionState>, sessionID: SessionID) {
-  return rememberPreemptiveSession(sessions, String(sessionID))
+function rememberSession(sessions: Map<string, PreemptiveSessionState>, sessionID: string) {
+  return rememberPreemptiveSession(sessions, sessionID)
 }
 
 export async function registerPreemptiveCompaction(
@@ -34,83 +31,36 @@ export async function registerPreemptiveCompaction(
   let active = true
   let disposed = false
   let watching: Promise<void> | undefined
+  const monitor = createPreemptiveCompactionMonitor({
+    ctx,
+    isActive: () => active && !stop.signal.aborted,
+    isCompactionInFlight: (sessionID) => sessions.get(sessionID)?.inFlight === true,
+    setCompactionInFlight: (sessionID, inboxID) => {
+      const state = rememberSession(sessions, sessionID)
+      state.inFlight = true
+      state.pendingInboxID = inboxID
+    },
+    clearCompactionInFlight: (sessionID) => {
+      const state = sessions.get(sessionID)
+      if (!state) return
+      state.inFlight = false
+      state.pendingInboxID = undefined
+    },
+  })
 
   const matchesLocation = (location: { directory: string; workspaceID?: string } | undefined) =>
     !location || (location.directory === directory && location.workspaceID === workspaceID)
-
-  async function resolveContextLimit(model: PreemptiveModelRef): Promise<number | undefined> {
-    const { data: models } = await ctx.model.list({ location: { directory }, types: ["chat"] })
-    const match = models.find(
-      (candidate) => candidate.providerID === model.providerID && candidate.id === model.modelID,
-    )
-    const limit = match?.limit.context
-    return typeof limit === "number" && Number.isFinite(limit) && limit > 0 ? limit : undefined
-  }
-
-  async function maybeCompact(sessionID: SessionID, state: PreemptiveSessionState, boundary: string | undefined) {
-    if (state.inFlight) return
-    const model = state.model
-    const totalInputTokens = windowInputTokens(state.tokens)
-    if (!model || totalInputTokens <= 0) return
-
-    let contextLimit: number | undefined
-    try {
-      contextLimit = await resolveContextLimit(model)
-    } catch (error) {
-      if (active) {
-        log(`${logTag} skipped: model catalog read failed`, {
-          sessionID,
-          providerID: model.providerID,
-          modelID: model.modelID,
-          errorType: errorType(error),
-        })
-      }
-      return
-    }
-    if (!active || stop.signal.aborted) return
-    if (contextLimit === undefined) {
-      if (active) {
-        log(`${logTag} skipped: unknown context limit`, {
-          sessionID,
-          providerID: model.providerID,
-          modelID: model.modelID,
-        })
-      }
-      return
-    }
-    if (!hasReachedPreemptiveThreshold(totalInputTokens, contextLimit)) return
-
-    state.inFlight = true
-    state.lastCompactionAt = Date.now()
-    try {
-      const inbox = await ctx.session.compact({ sessionID })
-      if (!active) return
-      state.compactedAtStep = boundary
-      state.pendingInboxID = inbox?.id
-      log(`${logTag} triggered`, {
-        sessionID,
-        providerID: model.providerID,
-        modelID: model.modelID,
-        inputTokens: totalInputTokens,
-        contextLimit,
-      })
-    } catch (error) {
-      state.inFlight = false
-      if (active) {
-        log(`${logTag} failed`, {
-          sessionID,
-          providerID: model.providerID,
-          modelID: model.modelID,
-          errorType: errorType(error),
-        })
-      }
-    }
-  }
 
   async function observe() {
     for await (const event of ctx.event.subscribe({
       types: [
         "session.step.ended",
+        "session.text.started",
+        "session.text.ended",
+        "session.reasoning.started",
+        "session.reasoning.ended",
+        "session.tool.input.started",
+        "session.tool.called",
         "session.compaction.started",
         "session.compaction.ended",
         "session.compaction.failed",
@@ -122,8 +72,20 @@ export async function registerPreemptiveCompaction(
       if (!active || stop.signal.aborted) return
       if (!matchesLocation(event.location)) continue
       try {
+        if (event.type !== "session.step.ended") await monitor.onEvent(event)
         if (event.type === "session.deleted") {
           sessions.delete(event.data.sessionID)
+          monitor.clear(event.data.sessionID)
+          continue
+        }
+        if (
+          event.type === "session.text.started" ||
+          event.type === "session.text.ended" ||
+          event.type === "session.reasoning.started" ||
+          event.type === "session.reasoning.ended" ||
+          event.type === "session.tool.input.started" ||
+          event.type === "session.tool.called"
+        ) {
           continue
         }
         if (event.type === "session.compaction.started") {
@@ -151,12 +113,24 @@ export async function registerPreemptiveCompaction(
         const state = rememberSession(sessions, sessionID)
         state.tokens = event.data.tokens
         const boundary = event.data.assistantMessageID
-        if (boundary !== undefined && state.compactedAtStep === boundary) continue
+        if (boundary !== undefined && state.compactedAtStep === boundary) {
+          await monitor.onEvent(event)
+          continue
+        }
         state.compactedAtStep = undefined
         const lastCompactionAt = state.lastCompactionAt
-        if (lastCompactionAt !== undefined && Date.now() - lastCompactionAt < PREEMPTIVE_COMPACTION_COOLDOWN_MS)
-          continue
-        await maybeCompact(sessionID, state, boundary)
+        if (!(lastCompactionAt !== undefined && Date.now() - lastCompactionAt < PREEMPTIVE_COMPACTION_COOLDOWN_MS)) {
+          await runPreemptiveCompactionTrigger({
+            ctx,
+            directory,
+            sessionID: sessionID as SessionID,
+            state,
+            boundary,
+            isActive: () => active,
+            signal: stop.signal,
+          })
+        }
+        await monitor.onEvent(event)
       } catch (error) {
         if (active) log(`${logTag} event handling failed`, { type: event.type, errorType: errorType(error) })
       }
@@ -169,6 +143,7 @@ export async function registerPreemptiveCompaction(
     active = false
     stop.abort()
     sessions.clear()
+    monitor.dispose()
     const pending = registrations.splice(0)
     const results = await Promise.allSettled([watching, ...pending.map(async (registration) => registration.dispose())])
     const errors = results.flatMap((result) => (result.status === "rejected" ? [result.reason] : []))

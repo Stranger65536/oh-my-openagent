@@ -213,6 +213,8 @@ describe("OpenCode 2 runtime fallback cooldown configuration and policy", () => 
       maxFallbackAttempts: 3,
       cooldownSeconds: 60,
       restorePrimaryAfterCooldown: false,
+      timeoutSeconds: 30,
+      firstPromptTimeoutSeconds: 300,
     })
     expect(
       resolveFallbackPolicy({
@@ -222,6 +224,8 @@ describe("OpenCode 2 runtime fallback cooldown configuration and policy", () => 
           max_fallback_attempts: 2,
           cooldown_seconds: 5,
           restore_primary_after_cooldown: true,
+          timeout_seconds: 5,
+          first_prompt_timeout_seconds: 600,
         },
       }),
     ).toEqual({
@@ -230,6 +234,8 @@ describe("OpenCode 2 runtime fallback cooldown configuration and policy", () => 
       maxFallbackAttempts: 2,
       cooldownSeconds: 5,
       restorePrimaryAfterCooldown: true,
+      timeoutSeconds: 5,
+      firstPromptTimeoutSeconds: 600,
     })
     expect(
       resolveFallbackPolicy({

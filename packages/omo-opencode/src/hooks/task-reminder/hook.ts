@@ -2,9 +2,9 @@ import type { PluginInput } from "@opencode-ai/plugin"
 
 import { resolveSessionEventID } from "../../shared/event-session-id"
 
-const TASK_TOOLS = new Set(["task", "task_create", "task_list", "task_get", "task_update", "task_delete"])
-const TURN_THRESHOLD = 10
-const REMINDER_MESSAGE = `
+export const TASK_TOOLS = new Set(["task", "task_create", "task_list", "task_get", "task_update", "task_delete"])
+export const TURN_THRESHOLD = 10
+export const REMINDER_MESSAGE = `
 
 The task tools haven't been used recently. If you're tracking work, use task with action=create/update (or task_create/task_update) to record progress.`
 

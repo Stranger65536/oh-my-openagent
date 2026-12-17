@@ -61,12 +61,14 @@ async function applyRetryFallback(
     event.model = storedRef(pending.failed)
     state.current = pending.failed
     state.exhausted = true
+    if (!isSameModel(state.current, state.original)) deps.armFallbackTimeout(event.sessionID, livePolicy)
     return
   }
   const next = candidateRef(providerID, candidate)
   if (livePolicy.mode === "runtime") recordFailure(state, pending.failed, currentTime, livePolicy.cooldownSeconds)
   event.model = next
   acceptFallback(state, next)
+  deps.armFallbackTimeout(event.sessionID, livePolicy)
   log("[opencode-v2] retrying a failed request with a same-provider fallback", {
     sessionID: event.sessionID,
     providerID,
@@ -106,6 +108,7 @@ function applyTurnState(
     const restored = primaryRestoreRef(state.original, event, config)
     event.model = restored
     deps.storeState(event.sessionID, createFallbackState(state.agent, restored))
+    deps.cancelWatchdog(event.sessionID, "restore-primary")
     log("[opencode-v2] restored primary model after cooldown", {
       sessionID: event.sessionID,
       providerID: restored.providerID,
@@ -114,6 +117,7 @@ function applyTurnState(
     return true
   }
   event.model = storedRef(state.current)
+  deps.armFallbackTimeout(event.sessionID, policy)
   log("[opencode-v2] applied accepted same-provider fallback model", {
     sessionID: event.sessionID,
     providerID: state.current.providerID,
@@ -136,5 +140,10 @@ export async function resolveFallbackPrimary(deps: ModelFallbackDeps, event: Ses
     return
   }
   if (state && applyTurnState(deps, event, state, policy, config)) return
+  const before = event.model
   await applyProactiveFallback(deps, event)
+  if (!deps.isActive() || isSameModel(before, event.model)) return
+  const liveConfig = deps.readConfig()
+  const livePolicy = resolveFallbackPolicy(liveConfig)
+  if (liveConfig && livePolicy) deps.armFallbackTimeout(event.sessionID, livePolicy)
 }

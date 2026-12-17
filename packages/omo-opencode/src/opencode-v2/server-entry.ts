@@ -3,9 +3,12 @@ import * as Plugin from "@opencode/plugin/promise/plugin"
 import { log } from "../shared/logger"
 import { registerAgentUsageReminder } from "./agent-usage-reminder"
 import { registerAstGrepSgProvision } from "./ast-grep-sg-provision"
+import { registerAutoSlashCommand } from "./auto-slash-command"
 import { registerBashToolGuards } from "./bash-tool-guards"
+import { registerCategorySkillReminder } from "./category-skill-reminder"
 import { registerCompactionHooks } from "./compaction-hooks"
 import { registerCommentChecker } from "./comment-checker"
+import { createContinuationStopState } from "./continuation-stop-state"
 import { registerContextInjection } from "./context-injection"
 import { registerContextWindowRecovery } from "./context-window-recovery"
 import { registerContextWindowPruning } from "./context-window-pruning"
@@ -38,13 +41,16 @@ import { registerSessionNotification } from "./session-notification-register"
 import { registerSessionTools } from "./session-tools"
 import { registerSideParentContext } from "./side-parent-context"
 import { OPENCODE_V2_NOTICE_MESSAGE } from "./startup-notice"
+import { registerTaskReminder } from "./task-reminder"
 import { registerTaskTools } from "./task-tools"
 import { registerTeamInjectors } from "./team-injectors"
+import { registerTeamLifecycle } from "./team-lifecycle"
 import { registerTodoToolPolicy } from "./todo-tool-policy"
 import { registerTeamTools } from "./team-tools"
 import { registerThinkMode } from "./think-mode"
 import { registerTodoContinuation } from "./todo-continuation"
 import { registerToolOutputTruncation } from "./tool-output-truncation"
+import { registerUlwExecute } from "./ulw-execute"
 import { registerWebFetchRedirectGuard } from "./webfetch-redirect-guard"
 import { registerWriteExistingFileGuard } from "./write-existing-file-guard"
 
@@ -104,6 +110,8 @@ export const opencodeV2Server = Plugin.define({
       if (cleanupKeywordHooks) cleanups.push(cleanupKeywordHooks)
       const cleanupTeamInjectors = await registerTeamInjectors(context, hookConfig)
       if (cleanupTeamInjectors) cleanups.push(cleanupTeamInjectors)
+      const cleanupTeamLifecycle = await registerTeamLifecycle(context, hookConfig)
+      if (cleanupTeamLifecycle) cleanups.push(cleanupTeamLifecycle)
       const cleanupCompactionHooks = await registerCompactionHooks(context, hookConfig)
       if (cleanupCompactionHooks) cleanups.push(cleanupCompactionHooks)
       const cleanupPreemptiveCompaction = await registerPreemptiveCompaction(context, hookConfig)
@@ -132,6 +140,10 @@ export const opencodeV2Server = Plugin.define({
       if (cleanupGoalUsage) cleanups.push(cleanupGoalUsage)
       const cleanupAgentUsageReminder = await registerAgentUsageReminder(context, hookConfig)
       if (cleanupAgentUsageReminder) cleanups.push(cleanupAgentUsageReminder)
+      const cleanupTaskReminder = await registerTaskReminder(context, hookConfig)
+      if (cleanupTaskReminder) cleanups.push(cleanupTaskReminder)
+      const cleanupCategorySkillReminder = await registerCategorySkillReminder(context, hookConfig)
+      if (cleanupCategorySkillReminder) cleanups.push(cleanupCategorySkillReminder)
       const cleanupInteractiveBashTool = await registerInteractiveBashTool(context, hookConfig)
       if (cleanupInteractiveBashTool) cleanups.push(cleanupInteractiveBashTool)
       const cleanupInteractiveBashSession = await registerInteractiveBashSession(context, hookConfig)
@@ -148,8 +160,17 @@ export const opencodeV2Server = Plugin.define({
       if (cleanupSessionNotification) cleanups.push(cleanupSessionNotification)
       const cleanupLookAt = await registerLookAtTool(context, hookConfig)
       if (cleanupLookAt) cleanups.push(cleanupLookAt)
-      const cleanupTodoContinuation = await registerTodoContinuation(context, hookConfig)
+      const continuationStopState = createContinuationStopState()
+      const cleanupTodoContinuation = await registerTodoContinuation(context, hookConfig, continuationStopState)
       if (cleanupTodoContinuation) cleanups.push(cleanupTodoContinuation)
+      const cleanupAutoSlashCommand = await registerAutoSlashCommand(context, hookConfig)
+      if (cleanupAutoSlashCommand) cleanups.push(cleanupAutoSlashCommand)
+      const cleanupUlwExecute = await registerUlwExecute(context, hookConfig, {
+        onWorkPrompt: (sessionID) => {
+          continuationStopState.clear(sessionID)
+        },
+      })
+      if (cleanupUlwExecute) cleanups.push(cleanupUlwExecute)
       const cleanupAstGrepSgProvision = await registerAstGrepSgProvision(context, hookConfig)
       if (cleanupAstGrepSgProvision) cleanups.push(cleanupAstGrepSgProvision)
       const cleanupFsyncSkipWarning = await registerFsyncSkipWarning(context, hookConfig)

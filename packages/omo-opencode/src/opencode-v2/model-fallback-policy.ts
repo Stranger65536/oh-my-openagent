@@ -20,6 +20,8 @@ export type FallbackPolicy =
       readonly maxFallbackAttempts: number
       readonly cooldownSeconds: number
       readonly restorePrimaryAfterCooldown: boolean
+      readonly timeoutSeconds: number
+      readonly firstPromptTimeoutSeconds: number
     }
   | { readonly mode: "model" }
 
@@ -76,6 +78,8 @@ export function resolveFallbackPolicy(config: OhMyOpenCodeConfig | undefined): F
       cooldownSeconds: runtime.cooldown_seconds ?? DEFAULT_CONFIG.cooldown_seconds,
       restorePrimaryAfterCooldown:
         runtime.restore_primary_after_cooldown ?? DEFAULT_CONFIG.restore_primary_after_cooldown,
+      timeoutSeconds: runtime.timeout_seconds ?? DEFAULT_CONFIG.timeout_seconds,
+      firstPromptTimeoutSeconds: runtime.first_prompt_timeout_seconds ?? DEFAULT_CONFIG.first_prompt_timeout_seconds,
     }
   }
   if (config.model_fallback === true && !disabledHooks.includes("model-fallback")) return { mode: "model" }
@@ -102,6 +106,10 @@ function configuredFallbackModels(config: OhMyOpenCodeConfig, agentID: string) {
   const category = config.categories?.[override.category]
   if (!category?.fallback_models) return undefined
   return normalizeFallbackModels(category.fallback_models)
+}
+
+export function hasConfiguredFallbackModels(config: OhMyOpenCodeConfig, agentID: string): boolean {
+  return (configuredFallbackModels(config, agentID)?.length ?? 0) > 0
 }
 
 function sameProviderCandidates(

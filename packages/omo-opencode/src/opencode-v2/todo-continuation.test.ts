@@ -631,6 +631,57 @@ describe("OpenCode 2 preview native todo continuation", () => {
     await internal.cleanup()
   })
 
+  test("#given a stop prompt then an auto-slash project command expanding to an ulw-execute template #when idle fires #then stop state clears", async () => {
+    const host = await mounted()
+    onTestFinished(() => host.cleanup())
+    mkdirSync(join(host.directory, ".opencode", "commands"), { recursive: true })
+    writeFileSync(
+      join(host.directory, ".opencode", "commands", "run-plan.md"),
+      `---\ndescription: QA work template\n---\n<command-instruction>\nYou are starting an Atlas work session.\n</command-instruction>\n\n<session-context>\nSession ID: $SESSION_ID\nTimestamp: $TIMESTAMP\n</session-context>\n\n<user-request>\n$ARGUMENTS\n</user-request>\n`,
+    )
+    host.stored.set(sessionA, todoTurn(pendingTodos))
+
+    await host.dispatchPrompt(sessionA, "/stop-continuation")
+    await host.dispatchPrompt(sessionA, "/run-plan work", "msg_wrapper")
+    await host.dispatchIdle(sessionA)
+
+    expect(host.syntheticCalls).toHaveLength(1)
+  })
+
+  test("#given a stop prompt then an ulw-execute work prompt #when idle fires #then stop state clears while a later stop still blocks", async () => {
+    const host = await mounted()
+    onTestFinished(() => host.cleanup())
+    const workPrompt =
+      "<command-instruction>\nYou are starting an Atlas work session.\n</command-instruction>\n\n<session-context></session-context>"
+    host.stored.set(sessionA, todoTurn(pendingTodos))
+    await host.dispatchPrompt(sessionA, "/stop-continuation")
+    await host.dispatchPrompt(sessionA, "/ulw-execute plan", "msg_ulw_raw")
+    await host.dispatchIdle(sessionA)
+    expect(host.syntheticCalls).toHaveLength(1)
+
+    host.stored.set(sessionB, [
+      userMessage("Start", 1),
+      todoAssistant("msg_b1", [{ content: "Pending after stop", status: "pending" }]),
+      userMessage("/stop-continuation", 2, "msg_stop"),
+      completedAssistant(),
+      userMessage(workPrompt, 3, "msg_work"),
+      completedAssistant(),
+    ])
+    await host.dispatchIdle(sessionB)
+    expect(host.syntheticCalls).toHaveLength(2)
+
+    host.stored.set(sessionB, [
+      userMessage("Start", 1),
+      todoAssistant("msg_b2", [{ content: "Pending after work then stop", status: "pending" }]),
+      completedAssistant(),
+      userMessage(workPrompt, 2, "msg_work_2"),
+      userMessage("/stop-continuation", 3, "msg_stop_after"),
+      completedAssistant(),
+    ])
+    await host.dispatchIdle(sessionB)
+    expect(host.syntheticCalls).toHaveLength(2)
+  })
+
   test("#given a stop prompt while transcript guards are pending #then the stale idle boundary does not admit a continuation", async () => {
     const host = await mounted()
     host.stored.set(sessionA, todoTurn(pendingTodos))
