@@ -26,6 +26,7 @@ import { createMcpTestHost } from "./mcp-test-host"
 import { opencodeV2Server } from "./server-entry"
 import { createSessionHookTestHost } from "./session-hook-test-host"
 import { registerTeamInjectors } from "./team-injectors"
+import { buildTeamIdleWakeHint } from "./team-idle-wake"
 import { registerTeamTools } from "./team-tools"
 import { createToolHookTestHost } from "./tool-hook-test-host"
 
@@ -156,7 +157,14 @@ function writeTeamFixture(directory: string, options: { active?: boolean } = {})
   return { baseDir, teamRunId }
 }
 
-async function setupTeamTools(options: { directory: string; config: OhMyOpenCodeConfig; workspaceID?: string }) {
+async function setupTeamTools(options: {
+  directory: string
+  config: OhMyOpenCodeConfig
+  workspaceID?: string
+  session?: Plugin.Context["session"]
+  agent?: Plugin.Context["agent"]
+  model?: Plugin.Context["model"]
+}) {
   const host = createToolHookTestHost()
   const cleanup = await registerTeamTools(
     {
@@ -165,7 +173,10 @@ async function setupTeamTools(options: { directory: string; config: OhMyOpenCode
         ...(options.workspaceID ? { workspaceID: options.workspaceID } : {}),
       },
       tool: host.tool,
-    } as Pick<Plugin.Context, "location" | "tool">,
+      ...(options.session ? { session: options.session } : {}),
+      ...(options.agent ? { agent: options.agent } : {}),
+      ...(options.model ? { model: options.model } : {}),
+    } as Pick<Plugin.Context, "location" | "tool"> & Partial<Pick<Plugin.Context, "session" | "agent" | "model">>,
     options.config,
   )
   onTestFinished(async () => {
@@ -257,6 +268,77 @@ function writeMessagingTeamFixture(directory: string) {
     },
   })
   return { baseDir, teamRunId }
+}
+
+function setRuntimeMember(
+  baseDir: string,
+  teamRunId: string,
+  memberName: string,
+  patch: Record<string, unknown>,
+): void {
+  const stateFile = join(baseDir, "runtime", teamRunId, "state.json")
+  const state = JSON.parse(readFileSync(stateFile, "utf8")) as { members: Array<Record<string, unknown>> }
+  writeJson(stateFile, {
+    ...state,
+    members: state.members.map((member) => (member.name === memberName ? { ...member, ...patch } : member)),
+  })
+}
+
+function createWakeSessionHost() {
+  type SyntheticInput = Parameters<Plugin.Context["session"]["synthetic"]>[0]
+  type SyntheticOutput = Awaited<ReturnType<Plugin.Context["session"]["synthetic"]>>
+  const syntheticCalls: SyntheticInput[] = []
+  const getCalls: string[] = []
+  let syntheticError: Error | undefined
+  const wake = unsafeTestValue<Pick<Plugin.Context, "session" | "agent" | "model">>({
+    session: {
+      async get({ sessionID }: { sessionID: string }) {
+        getCalls.push(sessionID)
+        return {
+          id: sessionID,
+          agent: "build",
+          model: { id: "gpt-5.4", providerID: "openai" },
+          cost: 0,
+          tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+          outcome: "succeeded",
+          time: { created: 1, updated: 2, busy: 1, idle: 2 },
+          location: { directory: "fixture-project" },
+        }
+      },
+      async synthetic(input: SyntheticInput) {
+        syntheticCalls.push(input)
+        if (syntheticError) throw syntheticError
+        return unsafeTestValue<SyntheticOutput>({
+          id: "msg_synthetic",
+          sessionID: input.sessionID,
+          time: { created: 0 },
+          type: "synthetic",
+          payload: { text: input.text },
+          delivery: input.delivery ?? "steer",
+        })
+      },
+      async switchAgent() {},
+      async switchModel() {},
+    },
+    agent: {
+      async list() {
+        return { data: [] }
+      },
+    },
+    model: {
+      async list() {
+        return { data: [] }
+      },
+    },
+  })
+  return {
+    wake,
+    syntheticCalls,
+    getCalls,
+    setSyntheticError(error?: Error) {
+      syntheticError = error
+    },
+  }
 }
 
 function isolateHome(directory: string): () => void {
@@ -877,6 +959,225 @@ describe("OpenCode 2 preview team messaging and shutdown tools", () => {
       lastInjectedTurnMarker: "member-a-session#1",
       pendingInjectedMessageIds: [sent.messageId, broadcast.messageId],
     })
+  })
+
+  test("wakes an already-idle recipient through the public synthetic API without changing the send result or mailbox", async () => {
+    //#given
+    const directory = tempDirectory("omo-v2-team-live-wake-tool-")
+    const fixture = writeMessagingTeamFixture(directory)
+    setRuntimeMember(fixture.baseDir, fixture.teamRunId, "member-a", { status: "idle" })
+    const config = enabledConfig(fixture.baseDir)
+    const wakeHost = createWakeSessionHost()
+    const { host } = await setupTeamTools({ directory, config, ...wakeHost.wake })
+
+    //#when
+    const sent = JSON.parse(
+      await run(host, "team_send_message", {
+        teamRunId: fixture.teamRunId,
+        to: "member-a",
+        body: "wake me",
+        summary: "greeting",
+      }),
+    ) as { messageId: string; deliveredTo: string[] }
+
+    //#then
+    expect(sent.messageId).toEqual(expect.any(String))
+    expect(sent.deliveredTo).toEqual(["member-a"])
+    expect(wakeHost.getCalls).toEqual(["member-a-session"])
+    expect(wakeHost.syntheticCalls).toEqual([
+      {
+        sessionID: "member-a-session",
+        text: buildTeamIdleWakeHint(1),
+        description: "Team idle wake hint",
+        metadata: {
+          source: "omo-team-live-wake",
+          teamRunId: fixture.teamRunId,
+          memberName: "member-a",
+          unreadCount: 1,
+        },
+        delivery: "queue",
+        resume: true,
+      },
+    ])
+    expect(
+      readRuntimeState(fixture.baseDir, fixture.teamRunId).members.find((member) => member.name === "member-a"),
+    ).toMatchObject({
+      status: "running",
+      pendingInjectedMessageIds: [],
+    })
+    expect(readInboxMessages(fixture.baseDir, fixture.teamRunId, "member-a").entries).toEqual([
+      `${sent.messageId}.json`,
+    ])
+  })
+
+  test("broadcast wakes only idle recipients and leaves active members for their next turn", async () => {
+    //#given
+    const directory = tempDirectory("omo-v2-team-live-wake-broadcast-")
+    const fixture = writeMessagingTeamFixture(directory)
+    setRuntimeMember(fixture.baseDir, fixture.teamRunId, "member-a", { status: "idle" })
+    const config = enabledConfig(fixture.baseDir)
+    const wakeHost = createWakeSessionHost()
+    const { host } = await setupTeamTools({ directory, config, ...wakeHost.wake })
+
+    //#when
+    const broadcast = JSON.parse(
+      await run(host, "team_send_message", { teamRunId: fixture.teamRunId, to: "*", body: "hello all" }),
+    ) as { messageId: string; deliveredTo: string[] }
+
+    //#then
+    expect(broadcast.deliveredTo).toEqual(["member-a", "member-b"])
+    expect(wakeHost.syntheticCalls.map((call) => call.sessionID)).toEqual(["member-a-session"])
+    const state = readRuntimeState(fixture.baseDir, fixture.teamRunId)
+    expect(state.members.find((member) => member.name === "member-a")?.status).toBe("running")
+    expect(state.members.find((member) => member.name === "member-b")?.status).toBe("running")
+    expect(readInboxMessages(fixture.baseDir, fixture.teamRunId, "member-a").entries).toEqual([
+      `${broadcast.messageId}.json`,
+    ])
+    expect(readInboxMessages(fixture.baseDir, fixture.teamRunId, "member-b").entries).toEqual([
+      `${broadcast.messageId}.json`,
+    ])
+  })
+
+  test.each(["running", "errored", "completed", "shutdown_approved"] as const)(
+    "does not wake a %s recipient through the send tool",
+    async (status) => {
+      //#given
+      const directory = tempDirectory("omo-v2-team-live-wake-skip-")
+      const fixture = writeMessagingTeamFixture(directory)
+      setRuntimeMember(fixture.baseDir, fixture.teamRunId, "member-a", { status })
+      const config = enabledConfig(fixture.baseDir)
+      const wakeHost = createWakeSessionHost()
+      const { host } = await setupTeamTools({ directory, config, ...wakeHost.wake })
+
+      //#when
+      const sent = JSON.parse(
+        await run(host, "team_send_message", { teamRunId: fixture.teamRunId, to: "member-a", body: "no wake" }),
+      ) as { messageId: string; deliveredTo: string[] }
+
+      //#then
+      expect(sent.deliveredTo).toEqual(["member-a"])
+      expect(wakeHost.syntheticCalls).toEqual([])
+      expect(wakeHost.getCalls).toEqual([])
+      expect(
+        readRuntimeState(fixture.baseDir, fixture.teamRunId).members.find((member) => member.name === "member-a")
+          ?.status,
+      ).toBe(status)
+      expect(readInboxMessages(fixture.baseDir, fixture.teamRunId, "member-a").entries).toEqual([
+        `${sent.messageId}.json`,
+      ])
+    },
+  )
+
+  test("keeps the send result successful when public wake admission fails and restores the member idle", async () => {
+    //#given
+    const directory = tempDirectory("omo-v2-team-live-wake-fail-")
+    const fixture = writeMessagingTeamFixture(directory)
+    setRuntimeMember(fixture.baseDir, fixture.teamRunId, "member-a", { status: "idle" })
+    const config = enabledConfig(fixture.baseDir)
+    const wakeHost = createWakeSessionHost()
+    wakeHost.setSyntheticError(new Error("admission denied"))
+    const { host } = await setupTeamTools({ directory, config, ...wakeHost.wake })
+
+    //#when
+    const sent = JSON.parse(
+      await run(host, "team_send_message", { teamRunId: fixture.teamRunId, to: "member-a", body: "still sent" }),
+    ) as { messageId: string; deliveredTo: string[] }
+
+    //#then
+    expect(sent.deliveredTo).toEqual(["member-a"])
+    expect(wakeHost.syntheticCalls).toHaveLength(1)
+    expect(
+      readRuntimeState(fixture.baseDir, fixture.teamRunId).members.find((member) => member.name === "member-a")?.status,
+    ).toBe("idle")
+    expect(readInboxMessages(fixture.baseDir, fixture.teamRunId, "member-a").entries).toEqual([
+      `${sent.messageId}.json`,
+    ])
+  })
+
+  test("skips live wake when the public session API lacks synthetic and honors workspace and disabled-tool gates", async () => {
+    //#given
+    const directory = tempDirectory("omo-v2-team-live-wake-gates-")
+    const fixture = writeMessagingTeamFixture(directory)
+    setRuntimeMember(fixture.baseDir, fixture.teamRunId, "member-a", { status: "idle" })
+    const config = enabledConfig(fixture.baseDir)
+    const hooks = createSessionHookTestHost()
+    const legacyApi = await setupTeamTools({
+      directory,
+      config,
+      session: unsafeTestValue<Plugin.Context["session"]>(hooks.session),
+    })
+
+    //#when
+    const sent = JSON.parse(
+      await run(legacyApi.host, "team_send_message", { teamRunId: fixture.teamRunId, to: "member-a", body: "no api" }),
+    ) as { messageId: string; deliveredTo: string[] }
+
+    //#then
+    expect(sent.deliveredTo).toEqual(["member-a"])
+    expect(
+      readRuntimeState(fixture.baseDir, fixture.teamRunId).members.find((member) => member.name === "member-a")?.status,
+    ).toBe("idle")
+
+    //#when: non-local workspace
+    const wakeHost = createWakeSessionHost()
+    const workspace = await setupTeamTools({
+      directory,
+      config,
+      workspaceID: "wrk_fixture",
+      ...wakeHost.wake,
+    })
+
+    //#then
+    expect(workspace.cleanup).toBeUndefined()
+    expect(wakeHost.syntheticCalls).toEqual([])
+
+    //#when: team_send_message disabled
+    const disabledHost = createToolHookTestHost()
+    const disabledCleanup = await registerTeamTools(
+      {
+        location: { directory },
+        tool: disabledHost.tool,
+        ...wakeHost.wake,
+      } as Pick<Plugin.Context, "location" | "tool"> & Partial<Pick<Plugin.Context, "session" | "agent" | "model">>,
+      OhMyOpenCodeConfigSchema.parse({
+        team_mode: { enabled: true, base_dir: fixture.baseDir },
+        disabled_tools: ["team_send_message"],
+      }),
+    )
+    onTestFinished(async () => {
+      await disabledCleanup?.()
+    })
+
+    //#then
+    expect(snapshotToolNames(disabledHost)).not.toContain("team_send_message")
+    expect(wakeHost.syntheticCalls).toEqual([])
+  })
+
+  test("wakes idle recipients even when team-tool-gating is disabled", async () => {
+    //#given
+    const directory = tempDirectory("omo-v2-team-live-wake-ungated-")
+    const fixture = writeMessagingTeamFixture(directory)
+    setRuntimeMember(fixture.baseDir, fixture.teamRunId, "member-a", { status: "idle" })
+    const config = OhMyOpenCodeConfigSchema.parse({
+      team_mode: { enabled: true, base_dir: fixture.baseDir },
+      disabled_hooks: ["team-tool-gating"],
+    })
+    const wakeHost = createWakeSessionHost()
+    const { host } = await setupTeamTools({ directory, config, ...wakeHost.wake })
+
+    //#when
+    const sent = JSON.parse(
+      await run(
+        host,
+        "team_send_message",
+        { teamRunId: fixture.teamRunId, to: "member-a", body: "ungated wake" },
+        "unknown-session",
+      ),
+    ) as { deliveredTo: string[] }
+
+    //#then
+    expect(sent.deliveredTo).toEqual(["member-a"])
+    expect(wakeHost.syntheticCalls.map((call) => call.sessionID)).toEqual(["member-a-session"])
   })
 
   test("gates messaging and shutdown tools for non-participants and preserves V1 shutdown JSON and error shapes", async () => {

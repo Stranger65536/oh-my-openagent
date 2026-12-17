@@ -40,6 +40,7 @@ import { registerSearchCompatibility } from "./search-compatibility"
 import { registerSessionNotification } from "./session-notification-register"
 import { registerSessionTools } from "./session-tools"
 import { registerSideParentContext } from "./side-parent-context"
+import { registerSkillTool } from "./skill-tool"
 import { OPENCODE_V2_NOTICE_MESSAGE } from "./startup-notice"
 import { registerTaskReminder } from "./task-reminder"
 import { registerTaskTools } from "./task-tools"
@@ -175,6 +176,8 @@ export const opencodeV2Server = Plugin.define({
       if (cleanupAstGrepSgProvision) cleanups.push(cleanupAstGrepSgProvision)
       const cleanupFsyncSkipWarning = await registerFsyncSkipWarning(context, hookConfig)
       if (cleanupFsyncSkipWarning) cleanups.push(cleanupFsyncSkipWarning)
+      const cleanupSkillTool = await registerSkillTool(context, hookConfig)
+      if (cleanupSkillTool) cleanups.push(cleanupSkillTool)
       const cleanupMaxTools = await registerMaxToolsTrimming(context, hookConfig)
       if (cleanupMaxTools) cleanups.push(cleanupMaxTools)
       log(

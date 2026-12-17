@@ -5,6 +5,7 @@ import type { OhMyOpenCodeConfig } from "../config"
 import { migrateDisabledAgents } from "../shared/disabled-agents"
 import { isProviderDisabled } from "../shared/disabled-providers"
 import { log } from "../shared/logger"
+import { applyCompactionModelSelection } from "./compaction-model"
 import { readRosterConfig } from "./register-agents"
 
 export function configuredModelSelection(
@@ -21,9 +22,8 @@ export function configuredModelSelection(
   const category = override.category ? config.categories?.[override.category] : undefined
   if (category?.disable) return
   const primary = category?.models === undefined ? category : category.models[0]
-  const inherited = override.model === undefined
-    ? (typeof primary === "string" ? { model: primary } : primary)
-    : undefined
+  const inherited =
+    override.model === undefined ? (typeof primary === "string" ? { model: primary } : primary) : undefined
   const raw = override.model ?? inherited?.model
   const ref = raw === undefined ? undefined : parseModelString(raw)
   if (raw !== undefined && ref?.providerID !== model.providerID) return
@@ -50,7 +50,16 @@ export async function registerModelSelection(ctx: Plugin.Context): Promise<Plugi
   }
   let active = true
   const registration = await ctx.session.hook("experimental.model.resolve", async (event) => {
-    if (!active || event.kind !== "primary") return
+    if (!active) return
+    if (event.kind === "compaction") {
+      try {
+        await applyCompactionModelSelection(ctx, event, () => active)
+      } catch {
+        if (active) log("[opencode-v2] could not apply the compaction model selection")
+      }
+      return
+    }
+    if (event.kind !== "primary") return
     try {
       if (!readSelection(event)) return
       const [session, { data: agent }] = await Promise.all([

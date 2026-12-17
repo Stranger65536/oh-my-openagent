@@ -16,6 +16,7 @@ import { createEventBusTestHost } from "./event-bus-test-host"
 import { createMcpTestHost } from "./mcp-test-host"
 import { createModelFallbackController } from "./model-fallback-controller"
 import { resolveFallbackPolicy } from "./model-fallback-policy"
+import { COMPACTION_WATCHDOG_BUDGET_MS, createRuntimeFallbackCompaction } from "./runtime-fallback-compaction"
 import {
   createRuntimeFallbackWatchdog,
   MAX_TRACKED_WATCHDOG_SESSIONS,
@@ -152,6 +153,7 @@ function createFakeClock() {
     },
     delays: () => [...entries.values()].map((entry) => entry.delay),
     unrefCalls: () => [...entries.values()].map((entry) => entry.timer.unrefCalls),
+    now: () => now,
   }
 }
 
@@ -206,7 +208,7 @@ function createControllerHarness(
     ctx,
     readConfig,
     isActive: () => active,
-    now: () => 0,
+    now: () => clock.now(),
     clock: clock.clock,
   })
   return {
@@ -460,6 +462,32 @@ describe("OpenCode 2 runtime fallback watchdog primitives", () => {
     await flushAsync()
     expect(errors).toEqual(["ses_a:timeout:expiry failure"])
   })
+
+  test("#given more in-flight compactions than the tracking cap #when started #then the oldest compaction is evicted", () => {
+    const armedDelays: number[] = []
+    const tracker = createRuntimeFallbackCompaction({
+      now: () => 0,
+      kindOf: () => "timeout",
+      armTimeout: (_sessionID, delayMs) => {
+        armedDelays.push(delayMs)
+        return true
+      },
+      cancel: () => {},
+      windowOf: () => ({ timeoutMs: 1000, timeoutSeconds: 1 }),
+      maxTrackedSessions: 2,
+    })
+
+    tracker.handleStarted("ses_a", "start")
+    tracker.handleStarted("ses_b", "start")
+    tracker.handleStarted("ses_c", "start")
+
+    expect(COMPACTION_WATCHDOG_BUDGET_MS).toBe(600_000)
+    expect(tracker.trackedCount()).toBe(2)
+    expect(armedDelays).toEqual([1000, 1000, 1000])
+    expect(tracker.handleExpiry("ses_a", 1)).toBeUndefined()
+    tracker.clear()
+    expect(tracker.trackedCount()).toBe(0)
+  })
 })
 
 describe("OpenCode 2 runtime fallback timeout watchdog policy and lifecycle", () => {
@@ -627,21 +655,187 @@ describe("OpenCode 2 runtime fallback timeout watchdog policy and lifecycle", ()
     expect(harness.clock.delays()).toEqual([1000])
   })
 
-  test.each(["session.compaction.started", "session.compaction.ended", "session.compaction.failed"])(
-    "#given an armed fallback timeout #when %s arrives #then the timer is cancelled",
+  test("#given an armed fallback timeout #when session.compaction.started arrives #then expiry defers without interrupting during compaction", async () => {
+    const harness = createControllerHarness(() => runtimeConfig({ timeout_seconds: 1 }))
+    await armFallback(harness.controller)
+    harness.clock.advanceBy(300)
+
+    harness.controller.handleProgress(sessionID, "session.compaction.started")
+
+    expect(harness.clock.delays()).toEqual([1000])
+    harness.clock.advanceBy(1000)
+    await flushAsync()
+    expect(harness.interrupts).toEqual([])
+    expect(harness.clock.entries.size).toBe(1)
+  })
+
+  test("#given an accepted fallback and armed timeout #when model.selected repeats the current fallback #then state and timer are kept", async () => {
+    const harness = createControllerHarness(() => runtimeConfig({ timeout_seconds: 1 }))
+    await armFallback(harness.controller)
+    expect(harness.clock.entries.size).toBe(1)
+
+    harness.controller.handleLifecycle("session.model.selected", sessionID, { providerID: "fixture", id: "fallback" })
+
+    expect(harness.clock.entries.size).toBe(1)
+    const kept = resolveEvent(worker)
+    await harness.controller.resolvePrimary(kept)
+    expect(kept.model).toEqual(ref(fallback))
+
+    harness.controller.handleLifecycle("session.model.selected", sessionID, { providerID: "fixture", id: "other" })
+    expect(harness.clock.entries.size).toBe(0)
+    const after = resolveEvent(worker)
+    await harness.controller.resolvePrimary(after)
+    expect(after.model).toEqual(ref(worker))
+  })
+
+  test("#given a proactive configured fallback #when compaction ends and model.selected repeats the fallback #then the timer is kept and still interrupts", async () => {
+    const config = unsafeTestValue<OhMyOpenCodeConfig>({
+      runtime_fallback: { enabled: true, timeout_seconds: 1 },
+      agents: { build: { model: "fixture/worker", fallback_models: [fallback] } },
+    })
+    const harness = createControllerHarness(() => config, {
+      catalog: [catalogModel("fallback"), catalogModel("other")],
+    })
+    const resolved = resolveEvent(worker)
+    await harness.controller.resolvePrimary(resolved)
+    expect(resolved.model).toEqual(ref(fallback))
+    expect(harness.clock.entries.size).toBe(1)
+
+    harness.controller.handleProgress(sessionID, "session.compaction.started")
+    harness.controller.handleProgress(sessionID, "session.compaction.ended")
+    harness.controller.handleLifecycle("session.model.selected", sessionID, { providerID: "fixture", id: "fallback" })
+
+    expect(harness.clock.entries.size).toBe(1)
+    expect(harness.clock.delays()).toEqual([1000])
+    harness.clock.advanceBy(1000)
+    await flushAsync()
+    expect(harness.interrupts).toEqual([sessionID])
+  })
+
+  test.each(["session.compaction.ended", "session.compaction.failed"])(
+    "#given compaction in flight #when %s arrives #then a fresh full timeout window is armed from the end event",
     async (reason) => {
       const harness = createControllerHarness(() => runtimeConfig({ timeout_seconds: 1 }))
       await armFallback(harness.controller)
-      expect(harness.clock.entries.size).toBe(1)
+      harness.clock.advanceBy(300)
+      harness.controller.handleProgress(sessionID, "session.compaction.started")
+      harness.clock.advanceBy(200)
 
       harness.controller.handleProgress(sessionID, reason)
 
-      expect(harness.clock.entries.size).toBe(0)
-      harness.clock.advanceBy(5000)
+      expect(harness.clock.delays()).toEqual([1000])
+      harness.clock.advanceBy(999)
       await flushAsync()
       expect(harness.interrupts).toEqual([])
+      harness.clock.advanceBy(1)
+      await flushAsync()
+      expect(harness.interrupts).toEqual([sessionID])
     },
   )
+
+  test("#given compaction in flight #when repeated started and progress events arrive #then the budget is not extended and progress rearm is capped", async () => {
+    const harness = createControllerHarness(() => runtimeConfig({ timeout_seconds: 10 }))
+    await armFallback(harness.controller)
+    harness.controller.handleProgress(sessionID, "session.compaction.started")
+
+    while (harness.clock.now() < 599_000) {
+      harness.clock.advanceBy(Math.min(10_000, 599_000 - harness.clock.now()))
+    }
+    harness.controller.handleProgress(sessionID, "session.compaction.started")
+    harness.controller.handleProgress(sessionID, "session.text.delta")
+
+    expect(harness.clock.delays()).toEqual([1000])
+    harness.clock.advanceBy(999)
+    await flushAsync()
+    expect(harness.interrupts).toEqual([])
+    harness.clock.advanceBy(1)
+    await flushAsync()
+    expect(harness.interrupts).toEqual([sessionID])
+  })
+
+  test("#given compaction in flight #when compaction events repeat #then config is not reread per event", async () => {
+    let reads = 0
+    const config = runtimeConfig({ timeout_seconds: 1 })
+    const harness = createControllerHarness(() => {
+      reads += 1
+      return config
+    })
+    await armFallback(harness.controller)
+    const readsAfterArm = reads
+
+    harness.controller.handleProgress(sessionID, "session.compaction.started")
+    harness.controller.handleProgress(sessionID, "session.compaction.ended")
+    harness.controller.handleProgress(sessionID, "session.compaction.failed")
+
+    expect(reads).toBe(readsAfterArm)
+  })
+
+  test("#given compaction remains in flight #when the 600 second budget expires #then it interrupts once, resets state, clears session and logs", async () => {
+    const logFile = join(tmpdir(), `omo-v2-compaction-budget-${process.pid}-${Date.now()}.log`)
+    onTestFinished(() => {
+      _resetLoggerForTesting()
+      rmSync(logFile, { force: true })
+    })
+    _setLoggerForTesting({ filePath: logFile })
+    const harness = createControllerHarness(() => runtimeConfig({ timeout_seconds: 10 }))
+    await armFallback(harness.controller)
+    harness.controller.handleProgress(sessionID, "session.compaction.started")
+    expect(harness.clock.delays()).toEqual([10_000])
+
+    while (harness.clock.now() < COMPACTION_WATCHDOG_BUDGET_MS - 10_000) harness.clock.advanceBy(10_000)
+    await flushAsync()
+    expect(harness.interrupts).toEqual([])
+    harness.clock.advanceBy(9_999)
+    await flushAsync()
+    expect(harness.interrupts).toEqual([])
+    harness.clock.advanceBy(1)
+    await flushAsync()
+
+    expect(harness.interrupts).toEqual([sessionID])
+    expect(harness.clock.entries.size).toBe(0)
+    harness.controller.handleProgress(sessionID, "session.compaction.ended")
+    expect(harness.clock.entries.size).toBe(0)
+    harness.clock.advanceBy(10_000)
+    await flushAsync()
+    expect(harness.interrupts).toEqual([sessionID])
+    expect(harness.controller.fallbackStates.get(sessionID)?.current).toEqual({ providerID: "fixture", id: "worker" })
+    _flushForTesting()
+    expect(existsSync(logFile)).toBe(true)
+    const lines = readFileSync(logFile, "utf8")
+      .split(/\r?\n/)
+      .filter((line) => line.includes("[opencode-v2] runtime fallback watchdog"))
+    const payloads = lines.map((line) => JSON.parse(line.slice(line.indexOf("{"))))
+    expect(
+      payloads.some(
+        (row) => row.sessionID === sessionID && row.kind === "timeout" && row.reason === "compaction-in-flight",
+      ),
+    ).toBe(true)
+    expect(
+      payloads.some(
+        (row) =>
+          row.sessionID === sessionID && row.kind === "timeout" && row.budgetMs === COMPACTION_WATCHDOG_BUDGET_MS,
+      ),
+    ).toBe(true)
+    expect(payloads.some((row) => row.sessionID === sessionID && row.interrupted === true)).toBe(true)
+  })
+
+  test("#given deferred compaction #when the session is deleted or cleared #then compaction tracking and timer are cleaned", async () => {
+    for (const action of ["deleted", "clearSession", "clear"] as const) {
+      const harness = createControllerHarness(() => runtimeConfig({ timeout_seconds: 1 }))
+      await armFallback(harness.controller)
+      harness.controller.handleProgress(sessionID, "session.compaction.started")
+      expect(harness.clock.entries.size).toBe(1)
+      if (action === "deleted") harness.controller.handleLifecycle("session.deleted", sessionID)
+      else if (action === "clearSession") harness.controller.clearSession(sessionID)
+      else harness.controller.clear()
+      expect(harness.clock.entries.size).toBe(0)
+      harness.controller.handleProgress(sessionID, "session.compaction.ended")
+      expect(harness.clock.entries.size).toBe(0)
+      harness.clock.advanceBy(600_000)
+      await flushAsync()
+      expect(harness.interrupts).toEqual([])
+    }
+  })
 
   test("#given a child prompt with no configured fallback model #when first_prompt_timeout_seconds elapses #then no watchdog arms or interrupts", async () => {
     const config = unsafeTestValue<OhMyOpenCodeConfig>({
@@ -731,6 +925,22 @@ describe("OpenCode 2 runtime fallback timeout watchdog policy and lifecycle", ()
     harness.clock.advanceBy(1000)
     await flushAsync()
     expect(harness.interrupts).toEqual([childID])
+  })
+
+  test("#given a child first-prompt watchdog #when compaction starts #then it is cancelled without compaction deferral", async () => {
+    const harness = createControllerHarness(() =>
+      runtimeConfig({ timeout_seconds: 0, first_prompt_timeout_seconds: 1 }),
+    )
+    harness.controller.observeSessionCreated(childID, sessionID)
+    await harness.controller.handlePrompt(childID)
+    expect(harness.clock.delays()).toEqual([1000])
+
+    harness.controller.handleProgress(childID, "session.compaction.started")
+
+    expect(harness.clock.entries.size).toBe(0)
+    harness.clock.advanceBy(1000)
+    await flushAsync()
+    expect(harness.interrupts).toEqual([])
   })
 
   test("#given a child first-prompt watchdog #when progress, idle, deletion, zero timeout or disabled config occurs #then it is cancelled or skipped", async () => {
@@ -865,15 +1075,26 @@ describe("OpenCode 2 runtime fallback timeout watchdog preview wiring", () => {
     }
   })
 
-  test("#given an armed fallback timeout #when compaction starts #then the timer is cancelled", async () => {
+  test("#given a compaction inbox delivery and armed fallback timeout #when compaction holds past timeout and then ends #then no interrupt occurs during compaction and a fresh window interrupts after end", async () => {
     const { host, cleanup } = await prepare([fallback], {
-      runtime_fallback: { enabled: true, cooldown_seconds: 0, timeout_seconds: 0.03 },
+      runtime_fallback: { enabled: true, cooldown_seconds: 0, timeout_seconds: 0.08 },
     })
     try {
       await armHostFallback(host)
+      await host.bus.emitAndWait({
+        type: "session.inbox.enqueued",
+        data: { sessionID, inboxID: "inbox_compaction", item: { type: "compaction" } },
+      })
+      await host.bus.emitAndWait({
+        type: "session.inbox.delivered",
+        data: { sessionID, inboxID: "inbox_compaction" },
+      })
       await host.bus.emitAndWait({ type: "session.compaction.started", data: { sessionID } })
-      await sleep(100)
+      await sleep(160)
       expect(host.interrupts).toEqual([])
+      await host.bus.emitAndWait({ type: "session.compaction.ended", data: { sessionID } })
+      await host.bus.emitAndWait({ type: "session.model.selected", data: { sessionID, model: ref(fallback) } })
+      expect(await waitForInterrupts(host, 1)).toEqual([sessionID])
     } finally {
       await cleanup?.()
     }

@@ -5,6 +5,7 @@ import { join } from "node:path"
 import type { Plugin } from "@opencode/plugin"
 import type { SessionHooks } from "@opencode/plugin/promise/session"
 import { unsafeTestValue } from "../../../../test-support/unsafe-test-value"
+import { INTERRUPTED_TOOL_ERROR } from "../hooks/tool-pair-validator/tool-result-repair"
 import { createMcpTestHost } from "./mcp-test-host"
 import { registerMessageHistoryValidation, sanitizeMessageHistory } from "./message-history"
 import { opencodeV2Server } from "./server-entry"
@@ -63,6 +64,17 @@ function toolResult(id: string, name = "read", extra: Record<string, unknown> = 
     result: { type: "text", value: "ok" },
     providerExecuted: false,
     providerMetadata: { openai: { itemId: `fc_${id}` } },
+    ...extra,
+  }
+}
+
+function interruptedResult(id: string, name = "read", extra: Record<string, unknown> = {}) {
+  return {
+    type: "tool-result",
+    id,
+    name,
+    result: { type: "error", value: INTERRUPTED_TOOL_ERROR },
+    providerExecuted: false,
     ...extra,
   }
 }
@@ -126,7 +138,7 @@ function createContextHost(options: { parentID?: string; failGet?: boolean } = {
 }
 
 describe("OpenCode 2 message history sanitizer", () => {
-  test("removes an unpaired tool call while preserving paired calls, order, ids, and metadata", () => {
+  test("settles an unpaired tool call while preserving paired calls, order, ids, and metadata", () => {
     // given
     const pairedCall = toolCall("call_kept")
     const unpairedCall = toolCall("call_missing")
@@ -154,28 +166,30 @@ describe("OpenCode 2 message history sanitizer", () => {
     ])
     expect(result.issues.orphanToolResults).toEqual([])
     expect(result.issues.emptyAssistantMessages).toEqual([])
-    expect(result.messages).toHaveLength(4)
+    expect(result.messages).toHaveLength(5)
     expect(result.messages[0]).toBe(messages[0])
+    expect(result.messages[1]).toBe(assistantMessage)
     expect(result.messages[2]).toBe(toolMessage)
-    expect(result.messages[3]).toBe(messages[3])
-    const rebuilt = result.messages[1]
-    expect(rebuilt).not.toBe(assistantMessage)
-    expect(rebuilt.id).toBe("msg_assistant")
-    expect(rebuilt.metadata).toEqual({ source: "fixture" })
-    expect(unsafeTestValue<{ native?: unknown }>(rebuilt).native).toEqual({ openai: { itemId: "msg_1" } })
-    expect(rebuilt.content).toEqual([{ type: "text", text: "working" }, pairedCall])
-    expect(rebuilt.content[1]).toBe(pairedCall)
+    expect(result.messages[3]).toEqual(tool([interruptedResult("call_missing")]))
+    expect(result.messages[4]).toBe(messages[3])
+    const kept = result.messages[1]
+    expect(kept.id).toBe("msg_assistant")
+    expect(kept.metadata).toEqual({ source: "fixture" })
+    expect(unsafeTestValue<{ native?: unknown }>(kept).native).toEqual({ openai: { itemId: "msg_1" } })
+    expect(kept.content).toEqual([{ type: "text", text: "working" }, unpairedCall, pairedCall])
+    expect(kept.content[1]).toBe(unpairedCall)
+    expect(kept.content[2]).toBe(pairedCall)
+    expect(unpairedCall.providerMetadata).toEqual({ openai: { itemId: "fc_call_missing" } })
     expect(pairedCall.providerMetadata).toEqual({ openai: { itemId: "fc_call_kept" } })
   })
 
-  test("drops an assistant message emptied by removing its unpaired tool call", () => {
+  test("keeps assistant turns holding unpaired calls and settles each with an interrupted error result", () => {
     // given
-    const messages = [
-      user("continue"),
-      assistant([toolCall("call_missing")], { id: "msg_tool_only" }),
-      assistant([toolCall("call_missing_two"), { type: "text", text: "" }], { id: "msg_tool_and_empty_text" }),
-      user("next"),
-    ]
+    const firstCall = toolCall("call_missing")
+    const secondCall = toolCall("call_missing_two")
+    const firstAssistant = assistant([firstCall], { id: "msg_tool_only" })
+    const secondAssistant = assistant([secondCall, { type: "text", text: "" }], { id: "msg_tool_and_empty_text" })
+    const messages = [user("continue"), firstAssistant, secondAssistant, user("next")]
 
     // when
     const result = sanitizeMessageHistory(messages)
@@ -184,7 +198,99 @@ describe("OpenCode 2 message history sanitizer", () => {
     expect(result.changed).toBe(true)
     expect(result.issues.unpairedToolCalls.map((issue) => issue.callID)).toEqual(["call_missing", "call_missing_two"])
     expect(result.issues.emptyAssistantMessages).toEqual([])
-    expect(result.messages).toEqual([messages[0], messages[3]])
+    expect(result.messages).toHaveLength(6)
+    expect(result.messages[1]).toBe(firstAssistant)
+    expect(result.messages[2]).toEqual(tool([interruptedResult("call_missing")]))
+    expect(result.messages[3]).toBe(secondAssistant)
+    expect(result.messages[4]).toEqual(tool([interruptedResult("call_missing_two")]))
+    expect(result.messages[5]).toBe(messages[3])
+  })
+
+  test("preserves call input and namespace on the settled interrupted tool result", () => {
+    // given
+    expect(INTERRUPTED_TOOL_ERROR).toBe("[Tool execution was interrupted before it produced output]")
+    const call = toolCall("call_ns", "read", { input: { path: "nested/file.ts", limit: 7 }, namespace: "workspace" })
+    const assistantMessage = assistant([call], { id: "msg_ns" })
+    const messages = [user("run"), assistantMessage]
+
+    // when
+    const first = sanitizeMessageHistory(messages)
+    const second = sanitizeMessageHistory(first.messages)
+
+    // then
+    expect(first.messages[1]).toBe(assistantMessage)
+    expect(first.messages[2]).toEqual(tool([interruptedResult("call_ns", "read", { namespace: "workspace" })]))
+    expect(unsafeTestValue<{ input: unknown }>(first.messages[1].content[0]).input).toEqual({
+      path: "nested/file.ts",
+      limit: 7,
+    })
+    expect(second.changed).toBe(false)
+    expect(second.messages).toBe(first.messages)
+    expect(second.issues).toEqual({ unpairedToolCalls: [], orphanToolResults: [], emptyAssistantMessages: [] })
+  })
+
+  test("appends synthetic results after existing contiguous results in call order and drops orphan results", () => {
+    // given
+    const callA = toolCall("call_a")
+    const callB = toolCall("call_b")
+    const callC = toolCall("call_c")
+    const existing = tool([toolResult("call_b"), toolResult("call_orphan")])
+    const orphanOnly = tool([toolResult("call_orphan_two")])
+    const messages = [
+      user("run"),
+      assistant([callA, callB, callC], { id: "msg_multi" }),
+      existing,
+      orphanOnly,
+      assistant([{ type: "text", text: "done" }]),
+    ]
+
+    // when
+    const first = sanitizeMessageHistory(messages)
+    const second = sanitizeMessageHistory(first.messages)
+
+    // then
+    expect(first.changed).toBe(true)
+    expect(first.issues.unpairedToolCalls.map(({ callID }) => callID)).toEqual(["call_a", "call_c"])
+    expect(first.issues.orphanToolResults).toEqual([
+      { callID: "call_orphan", name: "read", messageIndex: 2 },
+      { callID: "call_orphan_two", name: "read", messageIndex: 3 },
+    ])
+    expect(first.messages).toHaveLength(5)
+    expect(first.messages[1].content).toEqual([callA, callB, callC])
+    expect(first.messages[2].content).toEqual([toolResult("call_b")])
+    expect(first.messages[2].content[0]).toBe(existing.content[0])
+    expect(first.messages[3]).toEqual(tool([interruptedResult("call_a"), interruptedResult("call_c")]))
+    expect(first.messages[4]).toBe(messages[4])
+    expect(second.changed).toBe(false)
+    expect(second.messages).toBe(first.messages)
+    expect(second.issues).toEqual({ unpairedToolCalls: [], orphanToolResults: [], emptyAssistantMessages: [] })
+  })
+
+  test("settles unpaired calls independently per assistant turn without pairing across non-tool messages", () => {
+    // given
+    const messages = [
+      user("first"),
+      assistant([toolCall("call_one")], { id: "msg_one" }),
+      user("middle"),
+      assistant([toolCall("call_two")], { id: "msg_two" }),
+      assistant([{ type: "text", text: "tail" }]),
+    ]
+
+    // when
+    const result = sanitizeMessageHistory(messages)
+
+    // then
+    expect(result.messages).toHaveLength(7)
+    expect(result.messages[1]).toBe(messages[1])
+    expect(result.messages[2]).toEqual(tool([interruptedResult("call_one")]))
+    expect(result.messages[3]).toBe(messages[2])
+    expect(result.messages[4]).toBe(messages[3])
+    expect(result.messages[5]).toEqual(tool([interruptedResult("call_two")]))
+    expect(result.messages[6]).toBe(messages[4])
+    expect(result.issues.unpairedToolCalls.map(({ callID, messageID }) => ({ callID, messageID }))).toEqual([
+      { callID: "call_one", messageID: "msg_one" },
+      { callID: "call_two", messageID: "msg_two" },
+    ])
   })
 
   test("leaves an empty tool message attached to an unchanged assistant turn", () => {
@@ -245,7 +351,11 @@ describe("OpenCode 2 message history sanitizer", () => {
     expect(leadingResult.messages).toEqual([leading[1]])
     expect(separatedResult.issues.unpairedToolCalls.map((issue) => issue.callID)).toEqual(["call_late"])
     expect(separatedResult.issues.orphanToolResults.map((issue) => issue.callID)).toEqual(["call_late"])
-    expect(separatedResult.messages).toEqual([separated[0], separated[2]])
+    expect(separatedResult.messages).toHaveLength(4)
+    expect(separatedResult.messages[0]).toBe(separated[0])
+    expect(separatedResult.messages[1]).toBe(separated[1])
+    expect(separatedResult.messages[2]).toEqual(tool([interruptedResult("call_late")]))
+    expect(separatedResult.messages[3]).toBe(separated[2])
   })
 
   test("preserves provider-executed tool calls and results without local tool messages", () => {
@@ -347,7 +457,7 @@ describe("OpenCode 2 message history sanitizer", () => {
     expect(mixedTool.content).toEqual([hostedFirst, orphan, hostedSecond])
   })
 
-  test("does not pair a local tool call with a provider-executed result", () => {
+  test("settles a local tool call sharing an id with a provider-executed result without touching the hosted result", () => {
     // given
     const assistantMessage = assistant([{ type: "text", text: "working" }, toolCall("call_shared")], {
       id: "msg_assistant",
@@ -365,9 +475,34 @@ describe("OpenCode 2 message history sanitizer", () => {
       { callID: "call_shared", name: "read", messageIndex: 1, messageID: "msg_assistant" },
     ])
     expect(result.issues.orphanToolResults).toEqual([])
-    expect(result.messages).toHaveLength(3)
-    expect(result.messages[1].content).toEqual([{ type: "text", text: "working" }])
+    expect(result.messages).toHaveLength(4)
+    expect(result.messages[1]).toBe(assistantMessage)
     expect(result.messages[2]).toBe(toolMessage)
+    expect(result.messages[2].content[0]).toBe(providerResult)
+    expect(result.messages[3]).toEqual(tool([interruptedResult("call_shared", "read")]))
+  })
+
+  test("settles a local unpaired call while preserving inline provider-executed call and result parts", () => {
+    // given
+    const hostedCall = toolCall("hosted_1", "web_search", { providerExecuted: true })
+    const hostedResult = toolResult("hosted_1", "web_search", { providerExecuted: true })
+    const localCall = toolCall("call_local")
+    const assistantMessage = assistant([hostedCall, hostedResult, localCall], { id: "msg_mixed_hosted" })
+    const messages = [user("search"), assistantMessage]
+
+    // when
+    const result = sanitizeMessageHistory(messages)
+
+    // then
+    expect(result.changed).toBe(true)
+    expect(result.issues.unpairedToolCalls.map(({ callID }) => callID)).toEqual(["call_local"])
+    expect(result.issues.orphanToolResults).toEqual([])
+    expect(result.messages).toHaveLength(3)
+    expect(result.messages[1]).toBe(assistantMessage)
+    expect(result.messages[1].content[0]).toBe(hostedCall)
+    expect(result.messages[1].content[1]).toBe(hostedResult)
+    expect(result.messages[1].content[2]).toBe(localCall)
+    expect(result.messages[2]).toEqual(tool([interruptedResult("call_local")]))
   })
 
   test("never mutates provider-executed standalone results and is idempotent", () => {
@@ -486,7 +621,7 @@ describe("OpenCode 2 message history sanitizer", () => {
 })
 
 describe("OpenCode 2 message history preview registration", () => {
-  test("repairs a main session by replacing event.messages", async () => {
+  test("repairs a main session by settling an unpaired call into a tool message", async () => {
     // given
     const host = createContextHost()
     const cleanup = await registerMessageHistoryValidation({ session: host.session }, {})
@@ -498,7 +633,9 @@ describe("OpenCode 2 message history preview registration", () => {
     // then
     expect(host.registered()).toBe(1)
     expect(host.getCalls()).toBe(1)
-    expect(event.messages).toEqual([event.messages[0]])
+    expect(event.messages).toHaveLength(3)
+    expect(event.messages[1].content).toEqual([toolCall("call_missing")])
+    expect(event.messages[2]).toEqual(tool([interruptedResult("call_missing")]))
     await cleanup?.()
     expect(host.registered()).toBe(0)
   })
@@ -626,7 +763,8 @@ describe("OpenCode 2 message history preview registration", () => {
 
     // then
     expect(cleanup).toBeDefined()
-    expect(event.messages).toHaveLength(1)
+    expect(event.messages).toHaveLength(3)
+    expect(event.messages[2]).toEqual(tool([interruptedResult("call_missing")]))
     await cleanup?.()
   })
 
@@ -726,8 +864,11 @@ describe("OpenCode 2 message history server wiring", () => {
     const afterCleanup = await host.dispatch(malformed())
 
     // then
-    expect(repaired.messages).toEqual([repaired.messages[0]])
+    expect(repaired.messages).toHaveLength(3)
+    expect(repaired.messages[1].content).toEqual([toolCall("call_missing")])
+    expect(repaired.messages[2]).toEqual(tool([interruptedResult("call_missing")]))
     expect(afterCleanup.messages).toHaveLength(3)
+    expect(afterCleanup.messages[1].content).toEqual([{ type: "text", text: "" }])
   })
 
   test.each([
@@ -755,7 +896,8 @@ describe("OpenCode 2 message history server wiring", () => {
     const event = await host.dispatch([user("run"), assistant([toolCall("call_missing")])])
 
     // then
-    expect(event.messages).toHaveLength(1)
+    expect(event.messages).toHaveLength(3)
+    expect(event.messages[2]).toEqual(tool([interruptedResult("call_missing")]))
   })
 
   test("#when the session is a child #then server wiring leaves malformed history untouched", async () => {

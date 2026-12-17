@@ -794,12 +794,18 @@ describe("OpenCode 2 context window pruning preview registration", () => {
       await host.context(context)
       const next = context.messages as unknown as Array<{
         role: string
-        content: Array<{ type: string; text?: string; result?: { value: unknown } }>
+        content: Array<{ type: string; text?: string; result?: { type?: string; value?: unknown } }>
       }>
-      expect(next.map((message) => message.role)).toEqual(["user", "assistant", "tool"])
+      expect(next.map((message) => message.role)).toEqual(["user", "assistant", "tool", "assistant", "tool"])
       expect(next[0].content[0].text).toBe(EMPTY_PLACEHOLDER)
-      expect(next[1].content[0]).toMatchObject({ type: "tool-call", id: "call_kept" })
-      expect(next[2].content[0].result?.value).toBe(PRUNING_NOTICE)
+      expect(next[1].content[0]).toMatchObject({ type: "tool-call", id: "call_missing" })
+      expect(next[2].content[0]).toMatchObject({
+        type: "tool-result",
+        id: "call_missing",
+        result: { type: "error" },
+      })
+      expect(next[3].content[0]).toMatchObject({ type: "tool-call", id: "call_kept" })
+      expect(next[4].content[0].result?.value).toBe(PRUNING_NOTICE)
       expect(host.compactCalls).toEqual([])
       expect(host.syntheticCalls).toEqual([])
 

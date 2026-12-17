@@ -36,6 +36,7 @@ const WATCHED_EVENTS = [
   "session.execution.succeeded",
   "session.execution.failed",
   "session.execution.interrupted",
+  "session.inbox.enqueued",
   "session.inbox.delivered",
   "session.model.selected",
   "session.deleted",
@@ -121,6 +122,20 @@ export async function registerModelFallback(
           if (typeof sessionID === "string") {
             controller.observeSessionCreated(sessionID, typeof parentID === "string" ? parentID : undefined)
           }
+          continue
+        }
+        if (event.type === "session.inbox.enqueued") {
+          const { sessionID, inboxID, item } = event.data
+          if (item.type === "compaction") controller.recordCompactionInbox(sessionID, inboxID)
+          continue
+        }
+        if (event.type === "session.inbox.delivered") {
+          const { sessionID, inboxID } = event.data
+          if (controller.consumeCompactionInbox(sessionID, inboxID)) continue
+        }
+        if (event.type === "session.model.selected") {
+          const { sessionID, model } = event.data
+          controller.handleLifecycle(event.type, sessionID, { providerID: model.providerID, id: model.id })
           continue
         }
         const sessionID = "sessionID" in event.data ? event.data.sessionID : undefined

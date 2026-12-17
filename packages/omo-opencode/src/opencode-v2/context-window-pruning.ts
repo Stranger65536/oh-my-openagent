@@ -3,6 +3,7 @@ import type { SessionCompaction, SessionContext } from "@opencode/plugin/promise
 import type { OhMyOpenCodeConfig } from "../config"
 import { errorType } from "../shared/error-type"
 import { log } from "../shared/logger"
+import { deduplicateToolOutputs, resolveContextWindowDeduplication } from "./context-window-pruning-deduplication"
 import { modelContextLimit, shouldRegisterContextWindowPruning } from "./context-window-pruning-policy"
 import { sanitizeEmptyContent } from "./context-window-pruning-sanitize"
 import { pruneAggressiveOutputs } from "./context-window-pruning-truncation"
@@ -17,6 +18,7 @@ export async function registerContextWindowPruning(
 ): Promise<Plugin.Cleanup | undefined> {
   if (!shouldRegisterContextWindowPruning(config, ctx.location.workspaceID)) return undefined
   const aggressive = config?.experimental?.aggressive_truncation === true
+  const deduplication = resolveContextWindowDeduplication(config)
   const directory = ctx.location.directory
   const registrations: Array<{ dispose(): Promise<void> | void }> = []
   let active = true
@@ -31,6 +33,17 @@ export async function registerContextWindowPruning(
         messages = repaired.messages
         if (!active) return
         event.messages = messages
+      }
+      let prunedDuplicateCalls = 0
+      let prunedDuplicateOutputs = 0
+      if (deduplication) {
+        const deduplicated = deduplicateToolOutputs(messages, deduplication.protectedTools)
+        if (deduplicated.changed) {
+          messages = deduplicated.messages
+          event.messages = messages
+        }
+        prunedDuplicateCalls = deduplicated.prunedCalls
+        prunedDuplicateOutputs = deduplicated.prunedOutputs
       }
       let truncatedOutputs = 0
       let bytesRemoved = 0
@@ -61,7 +74,7 @@ export async function registerContextWindowPruning(
           sufficient = pruned.sufficient
         }
       }
-      if (!repaired.changed && truncatedOutputs === 0) return
+      if (!repaired.changed && truncatedOutputs === 0 && prunedDuplicateOutputs === 0) return
       log(`${logTag} applied`, {
         sessionID: event.sessionID,
         scope,
@@ -69,6 +82,8 @@ export async function registerContextWindowPruning(
         removedMessages: repaired.removedMessages,
         replacedTextParts: repaired.replacedTextParts,
         injectedTextParts: repaired.injectedTextParts,
+        prunedDuplicateCalls,
+        prunedDuplicateOutputs,
         truncatedOutputs,
         bytesRemoved,
         targetBytesToRemove,

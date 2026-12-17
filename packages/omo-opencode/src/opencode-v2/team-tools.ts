@@ -17,7 +17,12 @@ import {
   createTeamTaskListTool,
   createTeamTaskUpdateTool,
 } from "../features/team-mode/tools/tasks"
+import { errorMessage } from "../shared/error-type"
+import { log } from "../shared/logger"
 import { toPreviewTool } from "./preview-tool"
+import { wakeIdleTeamRecipients, type TeamLiveWakeContext } from "./team-live-wake"
+
+type LegacyToolResult = Awaited<ReturnType<ToolDefinition["execute"]>>
 
 function stringArg(args: unknown, key: string): string | undefined {
   return isPlainRecord(args) && typeof args[key] === "string" ? args[key] : undefined
@@ -49,8 +54,64 @@ function withTeamGate(name: string, definition: ToolDefinition, config: TeamMode
   }
 }
 
-// shortcut: stock OpenCode 2.5.1 V2 exposes no plugin client, so team messaging persists to the mailbox without live wake and team_status concurrency is always zero; team_create/team_delete stay V1-only until a public V2 client and background manager land.
-function buildTeamTools(config: TeamModeConfig, directory: string, gatingEnabled: boolean): Info[] {
+function sendWakeTargets(result: LegacyToolResult): { deliveredTo: string[] } | undefined {
+  const text = typeof result === "string" ? result : result.output
+  try {
+    const parsed: unknown = JSON.parse(text)
+    if (!isPlainRecord(parsed) || !Array.isArray(parsed.deliveredTo)) return undefined
+    if (parsed.deliveredTo.some((value) => typeof value !== "string")) return undefined
+    return { deliveredTo: parsed.deliveredTo.filter((value): value is string => typeof value === "string") }
+  } catch {
+    return undefined
+  }
+}
+
+function withTeamLiveWake(
+  definition: ToolDefinition,
+  config: TeamModeConfig,
+  wake: TeamLiveWakeContext | undefined,
+): ToolDefinition {
+  if (wake === undefined || typeof wake.session.synthetic !== "function" || typeof wake.session.get !== "function") {
+    return definition
+  }
+  return {
+    ...definition,
+    execute: async (args, context) => {
+      const result = await definition.execute(args, context)
+      const target = sendWakeTargets(result)
+      const teamRunId = stringArg(args, "teamRunId")
+      if (target === undefined || teamRunId === undefined) {
+        log("[opencode-v2] team live wake skipped: send result unreadable", {
+          event: "team-live-wake-skipped",
+          reason: "send-result",
+        })
+        return result
+      }
+      try {
+        await wakeIdleTeamRecipients(wake, config, {
+          teamRunId,
+          deliveredTo: target.deliveredTo,
+          callerSessionID: context?.sessionID,
+        })
+      } catch (error) {
+        log("[opencode-v2] team live wake after send failed", {
+          event: "team-live-wake-error",
+          teamRunId,
+          error: errorMessage(error),
+        })
+      }
+      return result
+    },
+  }
+}
+
+// shortcut: stock OpenCode 2.5.1 V2 exposes no plugin client (team_status concurrency is always zero, team_create/team_delete stay V1-only); team_send_message wakes already-idle recipients through the public session synthetic API and leaves delivery to the mailbox injector.
+function buildTeamTools(
+  config: TeamModeConfig,
+  directory: string,
+  gatingEnabled: boolean,
+  wake: TeamLiveWakeContext | undefined,
+): Info[] {
   const gated = (name: string, definition: ToolDefinition) =>
     gatingEnabled ? withTeamGate(name, definition, config) : definition
   return [
@@ -74,7 +135,7 @@ function buildTeamTools(config: TeamModeConfig, directory: string, gatingEnabled
     ),
     toPreviewTool(
       "team_send_message",
-      gated("team_send_message", createTeamSendMessageTool(config, undefined)),
+      withTeamLiveWake(gated("team_send_message", createTeamSendMessageTool(config, undefined)), config, wake),
       directory,
     ),
     toPreviewTool(
@@ -96,14 +157,22 @@ function buildTeamTools(config: TeamModeConfig, directory: string, gatingEnabled
 }
 
 export async function registerTeamTools(
-  ctx: Pick<Plugin.Context, "location" | "tool">,
+  ctx: Pick<Plugin.Context, "location" | "tool"> & Partial<Pick<Plugin.Context, "session" | "agent" | "model">>,
   config: OhMyOpenCodeConfig | undefined,
 ): Promise<Plugin.Cleanup | undefined> {
   const teamConfig = config?.team_mode
   if (!teamConfig?.enabled || ctx.location.workspaceID) return
   const disabled = new Set(config?.disabled_tools ?? [])
   const gatingEnabled = !config?.disabled_hooks?.includes("team-tool-gating")
-  const tools = buildTeamTools(teamConfig, ctx.location.directory, gatingEnabled).filter(
+  const wake: TeamLiveWakeContext | undefined =
+    ctx.session === undefined
+      ? undefined
+      : {
+          session: ctx.session,
+          ...(ctx.agent === undefined ? {} : { agent: ctx.agent }),
+          ...(ctx.model === undefined ? {} : { model: ctx.model }),
+        }
+  const tools = buildTeamTools(teamConfig, ctx.location.directory, gatingEnabled, wake).filter(
     ({ name }) => !disabled.has(name),
   )
   if (tools.length === 0) return

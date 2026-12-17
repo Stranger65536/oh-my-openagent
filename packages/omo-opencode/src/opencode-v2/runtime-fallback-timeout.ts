@@ -2,21 +2,16 @@ import type { Plugin } from "@opencode/plugin"
 import type { OhMyOpenCodeConfig } from "../config"
 import { errorType } from "../shared/error-type"
 import { log } from "../shared/logger"
-import { resolveFallbackPolicy, type FallbackPolicy } from "./model-fallback-policy"
+import type { FallbackPolicy } from "./model-fallback-policy"
+import { createRuntimeFallbackCompaction } from "./runtime-fallback-compaction"
+import { createRuntimeFallbackExpiry, type RuntimeFallbackArmedTimeout } from "./runtime-fallback-expiry"
 import { createRuntimeFallbackFirstPrompt } from "./runtime-fallback-first-prompt"
 import {
   createRuntimeFallbackWatchdog,
   MAX_TRACKED_WATCHDOG_SESSIONS,
-  type RuntimeFallbackWatchdogKind,
   type WatchdogClock,
 } from "./runtime-fallback-watchdog"
-import { isSameModel, resetToPrimary, type SessionFallbackState } from "./runtime-fallback-state"
-
-type ArmedTimeout = {
-  readonly timeoutMs: number
-  readonly timeoutSeconds: number
-  loggedRearm: boolean
-}
+import { isSameModel, type SessionFallbackState } from "./runtime-fallback-state"
 
 export function createRuntimeFallbackTimeout(options: {
   ctx: Plugin.Context
@@ -26,11 +21,14 @@ export function createRuntimeFallbackTimeout(options: {
   storeState: (sessionID: string, state: SessionFallbackState) => void
   clearRequestKinds: (sessionID: string) => void
   clock?: WatchdogClock
+  now?: () => number
 }) {
   const { ctx, readConfig, isActive, fallbackStates, storeState, clearRequestKinds } = options
+  const now = options.now ?? Date.now
+  let expiry: ReturnType<typeof createRuntimeFallbackExpiry>
   const watchdog = createRuntimeFallbackWatchdog({
     ...(options.clock ? { clock: options.clock } : {}),
-    onExpire: (sessionID, kind) => handleWatchdogExpiry(sessionID, kind),
+    onExpire: (sessionID, kind) => expiry.handleWatchdogExpiry(sessionID, kind),
     onError: (sessionID, kind, error) => {
       if (isActive()) {
         log("[opencode-v2] runtime fallback watchdog failed", { sessionID, kind, errorType: errorType(error) })
@@ -38,11 +36,33 @@ export function createRuntimeFallbackTimeout(options: {
     },
   })
   const firstPrompt = createRuntimeFallbackFirstPrompt({ ctx, readConfig, isActive, watchdog })
-  const armedTimeouts = new Map<string, ArmedTimeout>()
+  const armedTimeouts = new Map<string, RuntimeFallbackArmedTimeout>()
+  const compaction = createRuntimeFallbackCompaction({
+    now,
+    kindOf: (sessionID) => watchdog.kindOf(sessionID),
+    armTimeout: (sessionID, delayMs) => watchdog.arm(sessionID, "timeout", delayMs),
+    cancel: (sessionID, reason) => cancelWatchdog(sessionID, reason),
+    windowOf: (sessionID) => {
+      const armed = armedTimeouts.get(sessionID)
+      return armed ? { timeoutMs: armed.timeoutMs, timeoutSeconds: armed.timeoutSeconds } : undefined
+    },
+  })
+  expiry = createRuntimeFallbackExpiry({
+    ctx,
+    readConfig,
+    isActive,
+    fallbackStates,
+    storeState,
+    clearRequestKinds,
+    armedTimeouts,
+    compaction,
+    firstPrompt,
+  })
 
   function cancelWatchdog(sessionID: string, reason: string) {
     const kind = watchdog.cancel(sessionID)
     armedTimeouts.delete(sessionID)
+    compaction.clearSession(sessionID)
     if (kind && isActive()) {
       log("[opencode-v2] runtime fallback watchdog cancelled", { sessionID, kind, reason })
     }
@@ -52,7 +72,6 @@ export function createRuntimeFallbackTimeout(options: {
     if (!isActive() || policy.mode !== "runtime") return
     const timeoutMs = policy.timeoutSeconds * 1000
     if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return
-    if (!watchdog.arm(sessionID, "timeout", timeoutMs)) return
     armedTimeouts.delete(sessionID)
     armedTimeouts.set(sessionID, {
       timeoutMs,
@@ -64,6 +83,10 @@ export function createRuntimeFallbackTimeout(options: {
       if (oldest === undefined) break
       armedTimeouts.delete(oldest)
     }
+    if (!compaction.armWithinBudget(sessionID, timeoutMs)) {
+      armedTimeouts.delete(sessionID)
+      return
+    }
     log("[opencode-v2] runtime fallback watchdog armed", {
       sessionID,
       kind: "timeout",
@@ -71,62 +94,18 @@ export function createRuntimeFallbackTimeout(options: {
     })
   }
 
-  async function handleWatchdogExpiry(sessionID: string, kind: RuntimeFallbackWatchdogKind) {
-    if (!isActive()) return
-    armedTimeouts.delete(sessionID)
-    const config = readConfig()
-    const policy = config ? resolveFallbackPolicy(config) : undefined
-    if (!config || !policy || policy.mode !== "runtime") {
-      log("[opencode-v2] runtime fallback watchdog skipped", { sessionID, kind, reason: "disabled" })
-      return
-    }
-    const timeoutSeconds = kind === "timeout" ? policy.timeoutSeconds : policy.firstPromptTimeoutSeconds
-    if (!Number.isFinite(timeoutSeconds) || timeoutSeconds <= 0) {
-      log("[opencode-v2] runtime fallback watchdog skipped", { sessionID, kind, reason: "timeout-disabled" })
-      return
-    }
-    if (kind === "first-prompt") {
-      if (!(await firstPrompt.verifyExpiry(sessionID, config, policy))) return
-      if (!isActive()) return
-    }
-    const state = fallbackStates.get(sessionID)
-    if (kind === "timeout" && state && isSameModel(state.current, state.original)) {
-      log("[opencode-v2] runtime fallback watchdog skipped", { sessionID, kind, reason: "stale-state" })
-      return
-    }
-    const model = state ? { providerID: state.current.providerID, modelID: state.current.id } : {}
-    if (state) storeState(sessionID, resetToPrimary(state))
-    clearRequestKinds(sessionID)
-    log("[opencode-v2] runtime fallback watchdog expired", { sessionID, kind, timeoutSeconds, ...model })
-    try {
-      const result = await ctx.session.interrupt({ sessionID })
-      if (isActive()) {
-        log("[opencode-v2] runtime fallback watchdog interrupted", {
-          sessionID,
-          kind,
-          interrupted: result?.interrupted === true,
-        })
-      }
-    } catch (error) {
-      if (isActive()) {
-        log("[opencode-v2] runtime fallback watchdog interrupt failed", {
-          sessionID,
-          kind,
-          errorType: errorType(error),
-        })
-      }
-    }
-  }
-
   function handleProgress(sessionID: string, reason = "progress") {
     if (!isActive()) return
+    if (reason === "session.compaction.started") {
+      compaction.handleStarted(sessionID, reason)
+      return
+    }
+    if (reason === "session.compaction.ended" || reason === "session.compaction.failed") {
+      compaction.handleEnded(sessionID, reason)
+      return
+    }
     const kind = watchdog.kindOf(sessionID)
-    if (
-      kind !== "timeout" ||
-      reason === "experimental.idle" ||
-      reason === "session.idle" ||
-      reason.startsWith("session.compaction.")
-    ) {
+    if (kind !== "timeout" || reason === "experimental.idle" || reason === "session.idle") {
       cancelWatchdog(sessionID, reason)
       return
     }
@@ -136,7 +115,7 @@ export function createRuntimeFallbackTimeout(options: {
       cancelWatchdog(sessionID, reason)
       return
     }
-    if (!watchdog.arm(sessionID, "timeout", armed.timeoutMs)) return
+    if (!compaction.armWithinBudget(sessionID, armed.timeoutMs)) return
     if (!armed.loggedRearm) {
       armed.loggedRearm = true
       log("[opencode-v2] runtime fallback watchdog re-armed", {
@@ -164,6 +143,7 @@ export function createRuntimeFallbackTimeout(options: {
 
   function clear() {
     firstPrompt.clear()
+    compaction.clear()
     armedTimeouts.clear()
     watchdog.clear()
   }
