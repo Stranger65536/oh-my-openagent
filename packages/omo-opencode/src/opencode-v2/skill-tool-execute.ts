@@ -7,6 +7,9 @@ import {
 } from "@oh-my-opencode/skills-loader-core/opencode-skill-loader/skill-descriptor-resolver"
 import { matchCommandByName } from "@oh-my-opencode/skills-loader-core/skill/skill-matcher"
 import type { OhMyOpenCodeConfig } from "../config"
+import type { LoadedSkill } from "../features/opencode-skill-loader/types"
+import type { SkillMcpManager } from "../features/skill-mcp-manager"
+import { formatMcpCapabilities } from "../tools/skill/mcp-capability-formatter"
 import { buildSkillPreviewCatalog } from "./skill-descriptor-catalog"
 import { loadPreviewSkillBody } from "./skill-tool-body"
 import { discoverSkillToolCommands, executeSkillToolCommand } from "./skill-tool-commands"
@@ -16,6 +19,7 @@ export type SkillToolExecuteDeps = {
   readonly directory: string
   readonly config: OhMyOpenCodeConfig
   readonly permission: Plugin.Context["permission"] | undefined
+  readonly mcpManager?: SkillMcpManager
 }
 
 function indeterminateError(originalName: string): Error {
@@ -72,6 +76,7 @@ export async function executeOmoSkill(
   }
   const selected = initial.descriptor
   let baseDir: string | undefined
+  let loadedSkill: LoadedSkill | undefined
   const loaded = await loadAuthorizedSkill(
     { name: requestedName, location: deps.directory, agent: String(context.agent) },
     {
@@ -80,6 +85,7 @@ export async function executeOmoSkill(
       async loadBody(binding) {
         const body = await loadPreviewSkillBody(initialCatalog, binding.descriptor)
         baseDir = body.baseDir
+        loadedSkill = body.skill
         return body.output
       },
     },
@@ -89,8 +95,13 @@ export async function executeOmoSkill(
     },
   )
   if (loaded.kind === "loaded") {
+    let content = loaded.body
+    if (loadedSkill?.mcpConfig && deps.mcpManager && context.sessionID) {
+      const mcpInfo = await formatMcpCapabilities(loadedSkill, deps.mcpManager, context.sessionID, deps.directory)
+      if (mcpInfo) content = `${content}\n${mcpInfo}`
+    }
     const directory = baseDir ?? deps.directory
-    return { content: loaded.body, output: { directory, content: loaded.body } }
+    return { content, output: { directory, content } }
   }
   if (loaded.kind === "denied") {
     throw new Error(`Skill "${selected.name}" is restricted to agent "${selected.owner ?? ""}"`)

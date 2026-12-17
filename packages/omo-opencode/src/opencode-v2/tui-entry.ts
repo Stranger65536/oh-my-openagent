@@ -2,9 +2,11 @@ import * as Plugin from "@opencode/plugin/tui/plugin"
 
 import { OPENCODE_V2_NOTICE_DURATION_MS, OPENCODE_V2_NOTICE_MESSAGE, OPENCODE_V2_NOTICE_TITLE } from "./startup-notice"
 import { createChildPickerCommand } from "./tui-child-picker"
+import { createNativeCommand } from "./tui-native-command"
 import { subscribeToSessionToasts } from "./tui-notifications"
 import { createPickerInvocations } from "./tui-picker-invocation"
 import { createSideCloseCommand } from "./tui-side-close"
+import { createSideCreator } from "./tui-side-create"
 import { createSideEscapeCommand } from "./tui-side-escape"
 import { createSidePickerCommand } from "./tui-side-picker"
 import { createSideSessionCommands } from "./tui-side-session"
@@ -62,6 +64,7 @@ export const opencodeV2Tui = Plugin.define({
       },
     })
     const beginPicker = createPickerInvocations(() => routeGeneration)
+    const sideCreator = createSideCreator(context)
     const sideEscape = createSideEscapeCommand(context, {
       isActive,
       routeGeneration: () => routeGeneration,
@@ -69,9 +72,10 @@ export const opencodeV2Tui = Plugin.define({
     const commands = [
       createPanelCommand(context, isActive),
       createChildPickerCommand(context, activation.signal, () => beginPicker("child")),
-      createSidePickerCommand(context, activation.signal, () => beginPicker("side"), sideEscape.reset),
-      ...createSideSessionCommands(context, isActive, () => routeGeneration),
+      createSidePickerCommand(context, activation.signal, () => beginPicker("side"), sideEscape.reset, sideCreator),
+      ...createSideSessionCommands(context, isActive, () => routeGeneration, sideCreator),
       createSideCloseCommand(context, { isActive, routeGeneration: () => routeGeneration }),
+      createNativeCommand(context, { isActive, routeGeneration: () => routeGeneration }),
       sideEscape.command,
     ]
     const startupToast = createTuiStartupToastGate(context.ui.toast, {

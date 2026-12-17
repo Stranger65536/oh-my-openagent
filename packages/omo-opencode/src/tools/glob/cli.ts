@@ -34,6 +34,7 @@ function buildRgArgs(options: GlobOptions): string[] {
   if (options.noIgnore) args.push("--no-ignore")
 
   args.push(`--glob=${options.pattern}`)
+  if (options.hidden === false) args.push("--glob=!**/.*")
 
   return args
 }
@@ -104,7 +105,16 @@ export async function runRgFiles(
   resolvedCli?: ResolvedCli,
   processSpawner: SearchProcessSpawner = spawn,
 ): Promise<GlobResult> {
-  await rgSemaphore.acquire()
+  try {
+    await rgSemaphore.acquire(options.signal)
+  } catch (error) {
+    return {
+      files: [],
+      totalFiles: 0,
+      truncated: false,
+      error: error instanceof Error ? error.message : String(error),
+    }
+  }
   try {
     return await runRgFilesInternal(options, resolvedCli, processSpawner)
   } finally {
@@ -143,6 +153,7 @@ async function runRgFilesInternal(
   }
 
   try {
+    options.signal?.throwIfAborted()
     const proc = processSpawner(command, {
       stdout: "pipe",
       stderr: "pipe",
@@ -154,6 +165,7 @@ async function runRgFilesInternal(
       proc,
       timeout,
       `Glob search timeout after ${timeout}ms`,
+      options.signal,
     )
 
     if (exitCode > 1 && stderr.trim()) {

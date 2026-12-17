@@ -157,7 +157,17 @@ export async function runRg(
   resolvedCli?: ResolvedCli,
   processSpawner: SearchProcessSpawner = spawn,
 ): Promise<GrepResult> {
-  await rgSemaphore.acquire()
+  try {
+    await rgSemaphore.acquire(options.signal)
+  } catch (error) {
+    return {
+      matches: [],
+      totalMatches: 0,
+      filesSearched: 0,
+      truncated: false,
+      error: error instanceof Error ? error.message : String(error),
+    }
+  }
   try {
     return await runRgInternal(options, resolvedCli, processSpawner)
   } finally {
@@ -183,6 +193,7 @@ async function runRgInternal(
   const paths = options.paths?.length ? options.paths : ["."]
   args.push(...paths)
   try {
+    options.signal?.throwIfAborted()
     const proc = processSpawner([cli.path, ...args], {
       stdout: "pipe",
       stderr: "pipe",
@@ -193,6 +204,7 @@ async function runRgInternal(
       proc,
       timeout,
       `Search timeout after ${timeout}ms`,
+      options.signal,
     )
 
     const truncated = stdout.length >= DEFAULT_MAX_OUTPUT_BYTES
@@ -234,7 +246,11 @@ export async function runRgCount(
   resolvedCli?: ResolvedCli,
   processSpawner: SearchProcessSpawner = spawn,
 ): Promise<CountResult[]> {
-  await rgSemaphore.acquire()
+  try {
+    await rgSemaphore.acquire(options.signal)
+  } catch (error) {
+    throw new Error(`Count search failed: ${error instanceof Error ? error.message : String(error)}`)
+  }
   try {
     return await runRgCountInternal(options, resolvedCli, processSpawner)
   } finally {
@@ -261,6 +277,7 @@ async function runRgCountInternal(
 
   const timeout = Math.min(options.timeout ?? DEFAULT_TIMEOUT_MS, DEFAULT_TIMEOUT_MS)
   try {
+    options.signal?.throwIfAborted()
     const proc = processSpawner([cli.path, ...args], {
       stdout: "pipe",
       stderr: "pipe",
@@ -271,6 +288,7 @@ async function runRgCountInternal(
       proc,
       timeout,
       `Search timeout after ${timeout}ms`,
+      options.signal,
     )
     if (exitCode > 1 && stderr.trim()) {
       throw new Error(stderr.trim())

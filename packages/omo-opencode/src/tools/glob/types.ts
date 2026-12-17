@@ -20,4 +20,5 @@ export interface GlobOptions {
   timeout?: number
   limit?: number
   threads?: number // limit rg thread count
+  signal?: AbortSignal
 }

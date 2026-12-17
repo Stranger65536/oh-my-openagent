@@ -43,6 +43,7 @@ const EXPECTED_REMOVED_LOW_PRIORITY = [
   "task_get",
   "task_list",
   "task_update",
+  "skill_mcp",
 ] as const
 
 const EXPECTED_REMAINING_SORTED = [
@@ -452,7 +453,7 @@ describe("OpenCode 2 preview max_tools server wiring", () => {
     const host = serverHost(directory, { nativeTools: NATIVE_TOOL_NAMES.map(fakeTool) })
     const cleanup = await opencodeV2Server.setup(host.context)
 
-    expect(pluginNamesFrom(host.tools)).toEqual(["look_at"])
+    expect(pluginNamesFrom(host.tools)).toEqual(["skill_mcp"])
     for (const name of NATIVE_TOOL_NAMES) expect(host.tools.snapshot().has(name)).toBe(true)
     expect(host.tools.registeredTransforms()).toBeGreaterThan(0)
 

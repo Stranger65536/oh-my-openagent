@@ -7,6 +7,7 @@ import {
   type SkillProvenance,
 } from "@oh-my-opencode/skills-loader-core/opencode-skill-loader/skill-provenance"
 import type { SkillDescriptor } from "@oh-my-opencode/skills-loader-core/opencode-skill-loader/skill-descriptor-resolver"
+import { parseSkillMcpConfigFromFrontmatter } from "@oh-my-opencode/skills-loader-core/opencode-skill-loader/skill-mcp-config"
 
 const FRONTMATTER_LIMIT = 64 * 1024
 const READ_CHUNK = 1024
@@ -142,6 +143,7 @@ export function readSkillFileMetadata(path: string, defaultName: string, provena
       owner,
       license: stringField(data, "license"),
       compatibility: stringField(data, "compatibility"),
+      mcpConfig: parsed.prefix ? parseSkillMcpConfigFromFrontmatter(parsed.prefix) : undefined,
       revision,
     }
   })

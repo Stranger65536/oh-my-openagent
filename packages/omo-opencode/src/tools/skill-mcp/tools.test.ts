@@ -180,6 +180,21 @@ describe("skill_mcp tool", () => {
       expect(tool.description).toContain("cdp_url")
     })
 
+    it("keeps arbitrary object argument keys in the arguments schema", () => {
+      // given
+      const tool = createSkillMcpTool({
+        manager,
+        getLoadedSkills: () => [],
+        getSessionID: () => "session",
+      })
+
+      // when
+      const parsed = tool.args.arguments.parse({ sql: "select 1", nested: { ok: true } })
+
+      // then
+      expect(parsed).toEqual({ sql: "select 1", nested: { ok: true } })
+    })
+
     it("includes cdp_url as an optional string in schema", () => {
       // given / #when
       const tool = createSkillMcpTool({

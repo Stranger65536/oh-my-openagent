@@ -8,11 +8,14 @@ import { join } from "node:path"
 import { unsafeTestValue } from "../../../../test-support/unsafe-test-value"
 import { NATIVE_EDITION_GUIDE_URL, NATIVE_EDITION_INSTALL_COMMAND } from "../cli/native-edition-hint"
 import tuiModule from "../tui"
+import { isolateAgentDiscoveryEnv } from "./test-agent-env"
 import { showOpenCodeV2Notice } from "./tui-entry"
 
 let startupDisabledDirectory = ""
+let agentEnv: ReturnType<typeof isolateAgentDiscoveryEnv> | undefined
 
 beforeAll(() => {
+  agentEnv = isolateAgentDiscoveryEnv()
   startupDisabledDirectory = mkdtempSync(join(tmpdir(), "omo-v2-tui-startup-disabled-"))
   mkdirSync(join(startupDisabledDirectory, ".omo"), { recursive: true })
   writeFileSync(
@@ -25,6 +28,7 @@ beforeAll(() => {
 
 afterAll(() => {
   if (startupDisabledDirectory) rmSync(startupDisabledDirectory, { recursive: true, force: true })
+  agentEnv?.cleanup()
 })
 
 type ShownToast = { readonly title: string; readonly message: string; readonly variant: string }
@@ -93,11 +97,15 @@ function recordingHost({
     },
   }
   const choices: Array<DialogSelectOptions<string>> = []
+  let cleared = 0
   const dialog = {
     prompt: async () => "dialog question" as string | undefined,
     select: async (options: DialogSelectOptions<string>) => {
       choices.push(options)
       return options.options[0]?.value
+    },
+    clear: () => {
+      cleared += 1
     },
   }
   const router = {
@@ -174,7 +182,7 @@ function recordingHost({
   }
   return {
     context: context as unknown as Context, shown, slots, listeners, commands, router, panel: context.ui.panel,
-    parent, side, child, sessions, session, dialog, choices, createInputs, prompts, interruptInputs, removeInputs,
+    parent, side, child, sessions, session, dialog, choices, cleared: () => cleared, createInputs, prompts, interruptInputs, removeInputs,
     setMode: (next: string) => { mode = next },
     setPending: (keys: string[]) => { pendingKeys = keys },
     setStatus: (next: "idle" | "running") => { status = next },
@@ -228,6 +236,14 @@ function slashCommand(host: ReturnType<typeof recordingHost>, name: string) {
   const command = [...host.commands.values()].find((candidate) => candidate.slash?.name === name)
   if (!command) throw new Error(`Missing slash command: ${name}`)
   return command
+}
+
+function selectValue(host: ReturnType<typeof recordingHost>, value: string | undefined) {
+  const select = host.dialog.select
+  host.dialog.select = async (options) => {
+    await select(options)
+    return value
+  }
 }
 
 function holdSideCreation(host: ReturnType<typeof recordingHost>) {
@@ -362,7 +378,7 @@ describe("OpenCode 2 TUI notice", () => {
 
     // then
     expect([...host.commands.values()].map((command) => command.slash?.name)).toEqual([
-      "omo-panel", "omo-children", "omo-sides", "omo-side", "omo-side-back", "omo-side-close",
+      "omo-panel", "omo-children", "omo-sides", "omo-side", "omo-side-back", "omo-side-close", "native",
     ])
     await cleanup()
   })
@@ -788,17 +804,45 @@ describe("OpenCode 2 retained side chooser", () => {
       }
     }
     const select = host.dialog.select
-    host.dialog.select = async (options) => { await select(options); return earlierID.id }
+    host.dialog.select = async (options) => { await select(options); return `session:${earlierID.id}` }
     const cleanup = await setupHost(host)
 
     // when
     await slashCommand(host, "omo-sides").run()
 
     // then
+    expect(host.choices[0]?.current).toBe(`session:${host.parent.id}`)
     expect(host.choices[0]?.options).toEqual([
-      { value: "ses_oldest", title: "OmO side session", description: "Idle · ses_oldest" },
-      { value: "ses_earlier_id", title: "Follow-up note", description: "Succeeded · ses_earlier_id" },
-      { value: "ses_side", title: "OmO side session", description: "Running · ses_side" },
+      {
+        value: `session:${host.parent.id}`,
+        title: "Main · Untitled conversation",
+        description: host.parent.id,
+        category: "Main conversation",
+      },
+      {
+        value: "session:ses_oldest",
+        title: "OmO side #1 · Untitled side",
+        description: "Idle · ses_oldest",
+        category: "Retained OmO side sessions",
+      },
+      {
+        value: "session:ses_earlier_id",
+        title: "OmO side #2 · Follow-up note",
+        description: "Succeeded · ses_earlier_id",
+        category: "Retained OmO side sessions",
+      },
+      {
+        value: "session:ses_side",
+        title: "OmO side #3 · Untitled side",
+        description: "Running · ses_side",
+        category: "Retained OmO side sessions",
+      },
+      {
+        value: `new:${host.parent.id}`,
+        title: "New OmO side",
+        description: "Start another retained side conversation",
+        category: "Actions",
+      },
     ])
     expect(host.router.current()).toEqual({ type: "session", sessionID: earlierID.id })
     expect(host.createInputs).toEqual([])
@@ -814,10 +858,10 @@ describe("OpenCode 2 retained side chooser", () => {
       host.router.navigate({ type: "session", sessionID: host.parent.id })
       const select = host.dialog.select
       host.dialog.select = async (options) => {
-        const selected = await select(options)
+        await select(options)
         const side = host.side
         switch (change) {
-          case "unlisted": return host.child.id
+          case "unlisted": return `session:${host.child.id}`
           case "missing": host.sessions.delete(side.id); break
           case "marker": host.sessions.set(side.id, { ...side, metadata: { omoV2SideParentID: "ses_other" } }); break
           case "linked": host.sessions.set(side.id, { ...side, parentID: host.parent.id }); break
@@ -835,7 +879,7 @@ describe("OpenCode 2 retained side chooser", () => {
             ...host.parent, metadata: { omoV2SideParentID: "ses_other" },
           }); break
         }
-        return selected
+        return `session:${side.id}`
       }
       const cleanup = await setupHost(host)
 
@@ -850,14 +894,12 @@ describe("OpenCode 2 retained side chooser", () => {
     },
   )
 
-  it.each(["an empty list", "a repeated cursor", "a side as the current session"])(
+  it.each(["an empty list", "a repeated cursor"])(
     "keeps the current route for a chooser with %s",
     async (scenario) => {
       // given
       const host = recordingHost()
-      const fromSide = scenario === "a side as the current session"
-      const sessionID = fromSide ? host.side.id : host.parent.id
-      host.router.navigate({ type: "session", sessionID })
+      host.router.navigate({ type: "session", sessionID: host.parent.id })
       let pages = 0
       host.session.list = async () => {
         if (++pages > 2) throw new Error("Followed a repeated cursor")
@@ -871,12 +913,45 @@ describe("OpenCode 2 retained side chooser", () => {
       await slashCommand(host, "omo-sides").run()
 
       // then
-      expect(pages).toBe(fromSide ? 0 : scenario === "a repeated cursor" ? 2 : 1)
-      expect(host.choices).toEqual([])
-      expect(host.router.current()).toEqual({ type: "session", sessionID })
+      expect(pages).toBe(scenario === "a repeated cursor" ? 2 : 1)
+      if (scenario === "an empty list") {
+        expect(host.choices).toHaveLength(1)
+        expect(host.choices[0]?.options).toEqual([
+          expect.objectContaining({ value: `session:${host.parent.id}`, title: "Main · Untitled conversation" }),
+          expect.objectContaining({ value: "empty", disabled: true }),
+          expect.objectContaining({ value: `new:${host.parent.id}`, title: "New OmO side" }),
+        ])
+        expect(host.shown).toHaveLength(1)
+      } else {
+        expect(host.choices).toEqual([])
+        expect(host.shown.slice(1).map((toast) => toast.variant)).toEqual(["warning"])
+      }
+      expect(host.router.current()).toEqual({ type: "session", sessionID: host.parent.id })
       await cleanup()
     },
   )
+
+  it("opens the picker from a retained side with Main, the current side selected, and New side", async () => {
+    // given
+    const host = recordingHost()
+    host.router.navigate({ type: "session", sessionID: host.side.id })
+    selectValue(host, undefined)
+    const cleanup = await setupHost(host)
+
+    // when
+    await slashCommand(host, "omo-sides").run()
+
+    // then
+    expect(host.choices).toHaveLength(1)
+    expect(host.choices[0]?.current).toBe(`session:${host.side.id}`)
+    expect(host.choices[0]?.options.map((option) => option.value)).toEqual([
+      `session:${host.parent.id}`,
+      `session:${host.side.id}`,
+      `new:${host.parent.id}`,
+    ])
+    expect(host.router.current()).toEqual({ type: "session", sessionID: host.side.id })
+    await cleanup()
+  })
 
   it.each(["rejects", "stalls"])("opens the chooser and allows a retry when the status lookup %s", async (scenario) => {
     // given
@@ -901,9 +976,10 @@ describe("OpenCode 2 retained side chooser", () => {
     const first = choose.run()
     try {
       await Promise.race([first, watchdog])
-      expect(host.choices[0]?.options[0]?.description).toBe("Status unavailable · ses_side")
+      const sideOption = host.choices[0]?.options.find((option) => option.value === `session:${host.side.id}`)
+      expect(sideOption?.description).toBe("Status unavailable · ses_side")
       host.session.active = active
-      host.dialog.select = select
+      host.dialog.select = async (options) => { await select(options); return `session:${host.side.id}` }
       await choose.run()
 
       // then
@@ -921,7 +997,7 @@ describe("OpenCode 2 retained side chooser", () => {
     host.router.navigate({ type: "session", sessionID: host.parent.id })
     const olderSide = olderCommand === "omo-sides"
     const newerCommand = olderSide ? "omo-children" : "omo-sides"
-    const olderID = olderSide ? host.side.id : host.child.id
+    const olderValue = olderSide ? `session:${host.side.id}` : host.child.id
     const newerID = olderSide ? host.child.id : host.side.id
     const listing = Promise.withResolvers<void>()
     const releaseList = Promise.withResolvers<void>()
@@ -948,7 +1024,8 @@ describe("OpenCode 2 retained side chooser", () => {
     const select = host.dialog.select
     host.dialog.select = async (options) => {
       const selected = await select(options)
-      if (selected !== olderID) return selected
+      const chosen = options.title === "OmO side sessions" ? `session:${host.side.id}` : selected
+      if (chosen !== olderValue) return chosen
       host.setMode("modal")
       obsoleteDialog.resolve()
       return dismissObsoleteDialog.promise
@@ -968,7 +1045,9 @@ describe("OpenCode 2 retained side chooser", () => {
 
       // then
       expect(host.router.current()).toEqual({ type: "session", sessionID: newerID })
-      expect(host.choices.map(({ options }) => options[0]?.value)).toEqual([newerID])
+      expect(host.choices).toHaveLength(1)
+      const newerValue = olderSide ? host.child.id : `session:${host.side.id}`
+      expect(host.choices[0]?.options.some((option) => option.value === newerValue)).toBe(true)
     } finally {
       releaseList.resolve()
       releaseRead.resolve()
@@ -996,6 +1075,11 @@ describe("OpenCode 2 retained side chooser", () => {
         host.session.get = async (input) => {
           if (input.sessionID === host.side.id) await hold()
           return get(input)
+        }
+        const select = host.dialog.select
+        host.dialog.select = async (options) => {
+          await select(options)
+          return `session:${host.side.id}`
         }
       } else {
         const select = host.dialog.select
@@ -1048,6 +1132,7 @@ describe("OpenCode 2 retained side chooser", () => {
     }
     const cleanup = await setupHost(host)
     const chooser = slashCommand(host, "omo-sides")
+    selectValue(host, `session:${nextSide.id}`)
     host.router.navigate({ type: "session", sessionID: host.parent.id })
 
     try {
@@ -1065,13 +1150,80 @@ describe("OpenCode 2 retained side chooser", () => {
       expect(host.choices).toEqual([])
       releaseSecond.resolve()
       await second
-      expect(host.choices.map(({ options }) => options.map(({ value }) => value))).toEqual([[nextSide.id]])
+      expect(host.choices.map(({ options }) => options.map(({ value }) => value))).toEqual([[
+        `session:${nextParent.id}`, `session:${nextSide.id}`, `new:${nextParent.id}`,
+      ]])
       expect(host.router.current()).toEqual({ type: "session", sessionID: nextSide.id })
     } finally {
       releaseFirst.resolve()
       releaseSecond.resolve()
       await cleanup()
     }
+  })
+
+  it("opens the picker from a retained side and returns to Main when selected", async () => {
+    // given
+    const host = recordingHost()
+    host.router.navigate({ type: "session", sessionID: host.side.id })
+    selectValue(host, `session:${host.parent.id}`)
+    const cleanup = await setupHost(host)
+
+    // when
+    await slashCommand(host, "omo-sides").run()
+
+    // then
+    expect(host.choices).toHaveLength(1)
+    expect(host.choices[0]?.current).toBe(`session:${host.side.id}`)
+    expect(host.choices[0]?.options.map((option) => option.value)).toEqual([
+      `session:${host.parent.id}`,
+      `session:${host.side.id}`,
+      `new:${host.parent.id}`,
+    ])
+    expect(host.router.current()).toEqual({ type: "session", sessionID: host.parent.id })
+    await cleanup()
+  })
+
+  it("creates a new side from the picker New side option under the validated parent", async () => {
+    // given
+    const host = recordingHost()
+    host.router.navigate({ type: "session", sessionID: host.parent.id })
+    selectValue(host, `new:${host.parent.id}`)
+    host.dialog.prompt = async () => "picker question"
+    const cleanup = await setupHost(host)
+
+    // when
+    await slashCommand(host, "omo-sides").run()
+
+    // then
+    expect(host.createInputs).toEqual([expect.objectContaining({
+      metadata: host.side.metadata,
+      location: host.parent.location,
+    })])
+    expect(host.prompts).toEqual([{ sessionID: host.side.id, text: "picker question", delivery: "queue" }])
+    expect(host.router.current()).toEqual({ type: "session", sessionID: host.side.id })
+    await cleanup()
+  })
+
+  it("shares the side creation lock between /omo-side and the picker New side option", async () => {
+    // given
+    const host = recordingHost()
+    host.router.navigate({ type: "session", sessionID: host.parent.id })
+    const cleanup = await setupHost(host)
+    const creation = holdSideCreation(host)
+    const pendingSide = slashCommand(host, "omo-side").run("first question")
+    await creation.admitted(pendingSide)
+    selectValue(host, `new:${host.parent.id}`)
+
+    // when
+    await slashCommand(host, "omo-sides").run()
+    creation.finish()
+    await pendingSide
+
+    // then
+    expect(host.createInputs).toHaveLength(1)
+    expect(host.prompts).toEqual([{ sessionID: host.side.id, text: "first question", delivery: "queue" }])
+    expect(host.router.current()).toEqual({ type: "session", sessionID: host.side.id })
+    await cleanup()
   })
 })
 
@@ -1105,6 +1257,7 @@ describe("OpenCode 2 TUI side shortcuts", () => {
     // given
     const host = recordingHost()
     host.router.navigate({ type: "session", sessionID: host.parent.id })
+    selectValue(host, `session:${host.side.id}`)
     const cleanup = await setupHost(host)
     const { picker } = sideShortcuts(host)
 
@@ -1161,6 +1314,7 @@ describe("OpenCode 2 TUI side shortcuts", () => {
     // given
     const host = recordingHost()
     host.router.navigate({ type: "session", sessionID: host.side.id })
+    selectValue(host, undefined)
     const cleanup = await setupHost(host)
     const { picker, escape } = sideShortcuts(host)
 
@@ -1176,6 +1330,68 @@ describe("OpenCode 2 TUI side shortcuts", () => {
     // then
     expect(host.router.current()).toEqual({ type: "session", sessionID: host.side.id })
     await cleanup()
+  })
+})
+
+describe("OpenCode 2 TUI native command", () => {
+  it("registers /native and its alias in the preview even when the nudge hook is disabled", async () => {
+    // given
+    const host = recordingHost()
+    const cleanup = await setupHost(host)
+
+    // when
+    const command = slashCommand(host, "native")
+
+    // then
+    expect(command.id).toBe("omo.native.nudge")
+    expect(command.palette).toBe(true)
+    expect(command.bind).toBe(false)
+    expect(command.slash).toEqual({ name: "native", aliases: ["omo-native"] })
+    expect([...host.commands.values()].find((candidate) => candidate.slash?.aliases?.includes("omo-native"))).toBe(command)
+    expect(typeof command.enabled === "function" && command.enabled()).toBe(true)
+    await cleanup()
+  })
+
+  it("opens the four V1 actions from the home route and toasts the install handoff", async () => {
+    // given
+    const host = recordingHost()
+    const cleanup = await setupHost(host)
+
+    // when
+    await slashCommand(host, "native").run()
+
+    // then
+    expect(host.router.current()).toEqual({ type: "home" })
+    expect(host.choices).toHaveLength(1)
+    expect(host.choices[0]?.options.map((option) => option.value)).toEqual(["install", "guide", "later", "never"])
+    expect(host.cleared()).toBe(1)
+    expect(host.shown.slice(1)).toEqual([
+      expect.objectContaining({ message: expect.stringContaining(NATIVE_EDITION_INSTALL_COMMAND) }),
+    ])
+    await cleanup()
+  })
+
+  it("drops a pending dialog selection after cleanup without toasting or clearing", async () => {
+    // given
+    const host = recordingHost()
+    const cleanup = await setupHost(host)
+    const pending = Promise.withResolvers<string | undefined>()
+    const select = host.dialog.select
+    host.dialog.select = (options) => {
+      void select(options)
+      return pending.promise
+    }
+    const run = slashCommand(host, "native").run()
+
+    // when
+    await cleanup()
+    pending.resolve("install")
+    await run
+
+    // then
+    expect(host.choices).toHaveLength(1)
+    expect(host.cleared()).toBe(0)
+    expect(host.shown).toHaveLength(1)
   })
 })
 

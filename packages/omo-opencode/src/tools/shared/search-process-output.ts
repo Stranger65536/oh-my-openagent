@@ -11,32 +11,49 @@ function getErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
-function createProcessTimeout(proc: SpawnedProcess, timeoutMs: number, timeoutMessage: string): Promise<never> {
-  return new Promise<never>((_, reject) => {
-    const id = setTimeout(() => {
-      proc.kill()
-      reject(new Error(timeoutMessage))
-    }, timeoutMs)
-
-    // #3919: Handle rejected exits here so timeout cleanup cannot leak unhandled rejections.
-    void proc.exited.then(
-      () => clearTimeout(id),
-      () => clearTimeout(id),
-    )
-  })
+function abortReason(signal: AbortSignal | undefined): unknown {
+  return signal?.reason ?? new Error("Search aborted")
 }
 
 export async function collectSearchProcessOutput(
   proc: SpawnedProcess,
   timeoutMs: number,
   timeoutMessage: string,
+  signal?: AbortSignal,
 ): Promise<SearchProcessOutput> {
-  const stderrPromise = readProcessStream(proc.stderr).catch(getErrorMessage)
-  const stdout = await Promise.race([
-    readProcessStream(proc.stdout),
-    createProcessTimeout(proc, timeoutMs, timeoutMessage),
-  ])
-  const [exitCode, stderr] = await Promise.all([proc.exited, stderrPromise])
+  if (signal?.aborted) {
+    proc.kill()
+    throw abortReason(signal)
+  }
 
-  return { stdout, stderr, exitCode }
+  let cleanup = () => {}
+  const interrupted = new Promise<never>((_, reject) => {
+    const abort = () => {
+      proc.kill()
+      reject(abortReason(signal))
+    }
+    const id = setTimeout(() => {
+      proc.kill()
+      reject(new Error(timeoutMessage))
+    }, timeoutMs)
+    signal?.addEventListener("abort", abort, { once: true })
+    cleanup = () => {
+      clearTimeout(id)
+      signal?.removeEventListener("abort", abort)
+    }
+    // #3919: Handle rejected exits here so timeout/abort cleanup cannot leak unhandled rejections.
+    void proc.exited.then(cleanup, cleanup)
+  })
+
+  try {
+    const output = (async () => {
+      const stderrPromise = readProcessStream(proc.stderr).catch(getErrorMessage)
+      const stdout = await readProcessStream(proc.stdout)
+      const [exitCode, stderr] = await Promise.all([proc.exited, stderrPromise])
+      return { stdout, stderr, exitCode }
+    })()
+    return await Promise.race([output, interrupted])
+  } finally {
+    cleanup()
+  }
 }

@@ -1,10 +1,12 @@
 import type { Plugin } from "@opencode/plugin"
 import type { SessionContext } from "@opencode/plugin/promise/session"
 import type { OhMyOpenCodeConfig } from "../config"
+import type { SkillMcpManager } from "../features/skill-mcp-manager"
 import { buildSkillPreviewCatalog } from "./skill-descriptor-catalog"
 import { buildSkillToolDescription } from "./skill-tool-description"
 import { discoverSkillToolCommands } from "./skill-tool-commands"
 import { executeOmoSkill } from "./skill-tool-execute"
+import { createSkillMcpManager, registerSkillMcpTool } from "./skill-mcp-tool"
 import {
   NATIVE_SKILL_INPUT_SCHEMA,
   SKILL_TOOL_EDITOR_INPUT_SCHEMA,
@@ -35,9 +37,14 @@ function applyModelSchema(event: SessionContext, description: string): void {
   skill.input = SKILL_TOOL_MODEL_INPUT_SCHEMA
 }
 
+export type SkillToolDeps = {
+  readonly mcpManager?: SkillMcpManager
+}
+
 export async function registerSkillTool(
   ctx: Pick<Plugin.Context, "location" | "tool" | "session" | "permission">,
   config: OhMyOpenCodeConfig | undefined,
+  deps: SkillToolDeps = {},
 ): Promise<Plugin.Cleanup | undefined> {
   if (!config || ctx.location.workspaceID) return undefined
   if (config.disabled_tools?.includes(SKILL_TOOL_NAME)) return undefined
@@ -68,7 +75,12 @@ export async function registerSkillTool(
         draft.execute = async (input, context) => {
           const args = skillNameArgs(input)
           if (args && active && isOmoSkillAgent(String(context.agent))) {
-            return executeOmoSkill(args, context, { directory, config, permission: ctx.permission })
+            return executeOmoSkill(args, context, {
+              directory,
+              config,
+              permission: ctx.permission,
+              ...(deps.mcpManager === undefined ? {} : { mcpManager: deps.mcpManager }),
+            })
           }
           return nativeExecute(input, context)
         }
@@ -92,6 +104,47 @@ export async function registerSkillTool(
       await dispose()
     } catch (cleanupError) {
       throw new AggregateError([error, cleanupError], "OpenCode 2 skill tool setup and cleanup failed")
+    }
+    throw error
+  }
+}
+
+type SkillPreviewContext = Pick<Plugin.Context, "location" | "tool" | "session" | "permission"> &
+  Partial<Pick<Plugin.Context, "event">>
+
+export async function registerSkillPreview(
+  ctx: SkillPreviewContext,
+  config: OhMyOpenCodeConfig | undefined,
+): Promise<Plugin.Cleanup | undefined> {
+  if (!config || ctx.location.workspaceID) return undefined
+  const manager = createSkillMcpManager()
+  const cleanups: Plugin.Cleanup[] = []
+  let disposed = false
+  const dispose = async () => {
+    if (disposed) return
+    disposed = true
+    const results = await Promise.allSettled([
+      ...cleanups.splice(0).map(async (cleanup) => cleanup()),
+      manager.disconnectAll(),
+    ])
+    const errors = results.flatMap((result) => (result.status === "rejected" ? [result.reason] : []))
+    if (errors.length > 0) throw new AggregateError(errors, "OpenCode 2 skill preview cleanup failed")
+  }
+  try {
+    const skillCleanup = await registerSkillTool(ctx, config, { mcpManager: manager })
+    if (skillCleanup) cleanups.push(skillCleanup)
+    const mcpCleanup = await registerSkillMcpTool(ctx, config, { manager })
+    if (mcpCleanup) cleanups.push(mcpCleanup)
+    if (cleanups.length === 0) {
+      await manager.disconnectAll()
+      return undefined
+    }
+    return dispose
+  } catch (error) {
+    try {
+      await dispose()
+    } catch (cleanupError) {
+      throw new AggregateError([error, cleanupError], "OpenCode 2 skill preview setup and cleanup failed")
     }
     throw error
   }

@@ -86,6 +86,17 @@ describe("buildRgArgs", () => {
     expect(args).toContain("--glob=**/*.tsx")
   })
 
+  it("excludes hidden files when hidden is explicitly false", () => {
+    const args = buildRgArgs({ pattern: "*.ts", hidden: false })
+    expect(args).toContain("--glob=!**/.*")
+    expect(args).not.toContain("--hidden")
+  })
+
+  it("does not exclude hidden files when hidden defaults to true", () => {
+    const args = buildRgArgs({ pattern: "*.ts" })
+    expect(args).not.toContain("--glob=!**/.*")
+  })
+
   // Regression for #3726: broken/dangling symlinks should not surface as
   // tool errors. --no-messages silences ripgrep's non-fatal stderr warnings
   // for I/O issues (broken symlinks, permission denied) without suppressing
@@ -222,5 +233,58 @@ describe("runRgFiles", () => {
       truncated: false,
     })
     expect(spawnMock).toHaveBeenCalled()
+  })
+
+  it("#given an aborted signal #when glob runs #then it does not spawn and reports the abort reason", async () => {
+    const controller = new AbortController()
+    controller.abort(new Error("glob stopped"))
+    const spawnMock = mock((_command: string[], _options?: SpawnOptions): SpawnedProcess => createSpawnedProcess(0))
+
+    const result = await runRgFiles(
+      { pattern: "*.ts", paths: ["."], timeout: 1000, signal: controller.signal },
+      { path: "rg", backend: "rg" },
+      spawnMock,
+    )
+
+    expect(spawnMock).not.toHaveBeenCalled()
+    expect(result).toMatchObject({ files: [], error: "glob stopped" })
+  })
+
+  it("#given a running process #when the signal aborts #then it kills the process and reports the abort reason", async () => {
+    const controller = new AbortController()
+    const spawned = Promise.withResolvers<void>()
+    let killed = false
+    const hanging: SpawnedProcess = {
+      exitCode: null,
+      exited: new Promise<number>(() => {}),
+      stdout: new ReadableStream<Uint8Array>({}),
+      stderr: createTextStream(""),
+      stdin: new Writable({
+        write(_chunk, _encoding, callback) {
+          callback()
+        },
+      }),
+      pid: 3919,
+      kill() {
+        killed = true
+      },
+      ref() {},
+      unref() {},
+    }
+
+    const run = runRgFiles(
+      { pattern: "*.ts", paths: ["."], timeout: 1000, signal: controller.signal },
+      { path: "rg", backend: "rg" },
+      () => {
+        spawned.resolve()
+        return hanging
+      },
+    )
+    await spawned.promise
+    controller.abort(new Error("glob cancelled"))
+    const result = await run
+
+    expect(killed).toBe(true)
+    expect(result).toMatchObject({ files: [], error: "glob cancelled" })
   })
 })

@@ -34,6 +34,7 @@ export interface GrepOptions {
   threads?: number
   outputMode?: "content" | "files_with_matches" | "count"
   headLimit?: number
+  signal?: AbortSignal
 }
 
 export interface CountResult {

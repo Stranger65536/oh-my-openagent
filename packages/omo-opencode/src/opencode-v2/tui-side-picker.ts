@@ -1,40 +1,23 @@
 import type { Context, KeymapCommand } from "@opencode/plugin/tui/context"
 
 import type { BeginPicker } from "./tui-picker-invocation"
-import { isSessionID, isUsableSideParent, sameLocation, sideParentID } from "./tui-side-session"
-
-type Sessions = Context["client"]["session"]
-type Session = Awaited<ReturnType<Sessions["get"]>>
-const STATUS_TIMEOUT_MS = 1_000
-const outcomes = { succeeded: "Succeeded", failed: "Failed", interrupted: "Interrupted" }
-
-function isRetainedSide(side: Session, parent: Session): boolean {
-  return isSessionID(side.id) && side.parentID === undefined && !side.fork &&
-    side.time.archived === undefined && sideParentID(side) === parent.id && sameLocation(side, parent)
-}
-
-async function loadActiveStatus(session: Sessions, activation: AbortSignal) {
-  const signal = AbortSignal.any([activation, AbortSignal.timeout(STATUS_TIMEOUT_MS)])
-  if (signal.aborted) return
-
-  const unavailable = Promise.withResolvers<undefined>()
-  const onAbort = () => unavailable.resolve(undefined)
-  signal.addEventListener("abort", onAbort, { once: true })
-  try {
-    return await Promise.race([session.active({ signal }), unavailable.promise])
-  } catch {
-    return undefined
-  } finally {
-    signal.removeEventListener("abort", onAbort)
-  }
-}
+import { createSideCreator } from "./tui-side-create"
+import { listRetainedSides, loadActiveStatus, resolvePickerParent, statusDescription } from "./tui-side-picker-data"
+import { buildSidePickerOptions, parseSidePickerValue } from "./tui-side-picker-options"
+import { isRetainedSideForParent, isSessionID, isUsableSideParent, sameLocation } from "./tui-side-session"
 
 export function createSidePickerCommand(
-  { client: { session }, keymap, ui }: Context,
+  context: Context,
   signal: AbortSignal,
   beginPicker: BeginPicker,
   onPickerOpen?: () => void,
+  sideCreator = createSideCreator(context),
 ): KeymapCommand {
+  const {
+    client: { session },
+    keymap,
+    ui,
+  } = context
   const currentSession = () => {
     const route = ui.router.current()
     return !signal.aborted && route.type === "session" && isSessionID(route.sessionID) ? route.sessionID : undefined
@@ -57,70 +40,96 @@ export function createSidePickerCommand(
   }
 
   async function pick(): Promise<void> {
-    const parentID = currentSession()
-    if (!parentID) return
+    const currentID = currentSession()
+    if (!currentID) return
     const invocation = beginPicker()
     if (!invocation) return
-    const isCurrent = () => currentSession() === parentID && invocation.isCurrent()
+    const isCurrent = () => currentSession() === currentID && invocation.isCurrent()
     const canPresent = () => isCurrent() && keymap.mode.current() !== "modal"
     const request = { signal }
     try {
-      const parent = await session.get({ sessionID: parentID }, request)
+      const current = await session.get({ sessionID: currentID }, request)
       if (!canPresent()) return
-      if (!isUsableSideParent(parent, parentID) || parent.time.archived !== undefined) {
+      const parent = await resolvePickerParent(session, current, currentID, request)
+      if (!canPresent()) return
+      if (!parent) {
         warning("Open the original session to choose a retained side session.")
         return
       }
 
-      const retained = new Map<string, Session>()
-      const seenCursors = new Set<string>()
-      let cursor: string | undefined
-      do {
-        const page = await session.list({ parentID: null, archived: false, directory: parent.location.directory, cursor }, request)
-        if (!canPresent()) return
-        for (const side of page.data) {
-          if (isRetainedSide(side, parent)) retained.set(side.id, side)
-        }
-        cursor = page.cursor.next ?? undefined
-        if (cursor && seenCursors.has(cursor)) throw new Error("Repeated retained side session cursor")
-        if (cursor) seenCursors.add(cursor)
-      } while (cursor)
-
-      if (!retained.size) {
-        ui.toast.show({ message: "No retained OmO side sessions for this session.", variant: "info" })
-        return
-      }
+      const retained = await listRetainedSides(session, parent, request, canPresent)
+      if (!retained) return
 
       const active = await loadActiveStatus(session, signal)
       if (!canPresent()) return
-      const sorted = [...retained.values()].sort((left, right) =>
-        left.time.created - right.time.created || left.id.localeCompare(right.id))
+      const sorted = [...retained.values()].sort(
+        (left, right) => left.time.created - right.time.created || left.id.localeCompare(right.id),
+      )
+      const picker = buildSidePickerOptions({
+        parent: { id: parent.id, title: parent.title },
+        currentSessionID: currentID,
+        sides: sorted.map((side) => ({
+          id: side.id,
+          title: side.title,
+          description: statusDescription(side, active),
+        })),
+      })
       const selected = await ui.dialog.select({
-        title: "Retained OmO side sessions",
-        options: sorted.map((side) => {
-          const status = active?.[side.id]?.type === "running"
-            ? "Running"
-            : active ? (side.outcome ? outcomes[side.outcome] : "Idle") : "Status unavailable"
-          return {
-            value: side.id,
-            title: side.title?.replace(/\s+/g, " ").trim() || "OmO side session",
-            description: `${status} · ${side.id}`,
-          }
-        }),
+        title: "OmO side sessions",
+        placeholder: "Choose Main, a retained side, or New side",
+        options: picker.options,
+        current: picker.current,
       })
       if (!selected || !isCurrent()) return
-      if (!retained.has(selected)) {
+      const selection = parseSidePickerValue(selected)
+      if (!selection) return
+      if (selection.type === "new") {
+        if (selection.parentSessionID !== parent.id) {
+          if (canPresent()) warning("That side session is no longer available here.")
+          return
+        }
+        await sideCreator.start({
+          parentID: parent.id,
+          isCurrent,
+          warn: (message) => {
+            if (isCurrent()) warning(message)
+          },
+        })
+        return
+      }
+
+      const selectedID = selection.sessionID
+      if (selectedID === parent.id) {
+        const latestParent = await session.get({ sessionID: parent.id }, request)
+        if (!canPresent()) return
+        if (
+          !isUsableSideParent(latestParent, parent.id) ||
+          latestParent.time.archived !== undefined ||
+          !sameLocation(latestParent, parent)
+        ) {
+          warning("That session is no longer available here.")
+          return
+        }
+        ui.router.navigate({ type: "session", sessionID: parent.id })
+        return
+      }
+      if (!retained.has(selectedID)) {
         if (canPresent()) warning("That side session is no longer available here.")
         return
       }
 
       const [latestParent, side] = await Promise.all([
-        session.get({ sessionID: parentID }, request),
-        session.get({ sessionID: selected }, request),
+        session.get({ sessionID: parent.id }, request),
+        session.get({ sessionID: selectedID }, request),
       ])
       if (!canPresent()) return
-      if (!isUsableSideParent(latestParent, parentID) || latestParent.time.archived !== undefined ||
-        !sameLocation(latestParent, parent) || side.id !== selected || !isRetainedSide(side, latestParent)) {
+      if (
+        !isUsableSideParent(latestParent, parent.id) ||
+        latestParent.time.archived !== undefined ||
+        !sameLocation(latestParent, parent) ||
+        side.id !== selectedID ||
+        !isRetainedSideForParent(side, latestParent)
+      ) {
         warning("That side session is no longer available here.")
         return
       }

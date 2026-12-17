@@ -14,6 +14,7 @@ export type PreviewSkillBody = {
   readonly body: string
   readonly baseDir: string
   readonly output: string
+  readonly skill: LoadedSkill
 }
 
 async function materializeSkill(catalog: SkillPreviewCatalog, descriptor: SkillDescriptor): Promise<LoadedSkill> {
@@ -53,5 +54,5 @@ export async function loadPreviewSkillBody(
   }
   const baseDir = loaded.path ? dirname(loaded.path) : loaded.resolvedPath || catalog.directory
   const output = [`## Skill: ${descriptor.name}`, "", `**Base directory**: ${baseDir}`, "", body].join("\n")
-  return { body, baseDir, output }
+  return { body, baseDir, output, skill: loaded }
 }

@@ -32,6 +32,7 @@ export const OMO_V2_PLUGIN_TOOL_NAMES: ReadonlySet<string> = new Set([
   "team_reject_shutdown",
   "team_create",
   "team_delete",
+  "skill_mcp",
 ])
 
 const LOW_PRIORITY_TOOL_NAMES: ReadonlySet<string> = new Set(LOW_PRIORITY_TOOL_ORDER)
