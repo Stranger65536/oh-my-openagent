@@ -11,6 +11,7 @@ import { createMonitorOutput } from "../tools/monitor/monitor-output"
 import { createMonitorStart, executeMonitorStart } from "../tools/monitor/monitor-start"
 import { createMonitorStop } from "../tools/monitor/monitor-stop"
 import { createMonitorOutputInjector } from "./monitor-output-injector"
+import { registerMonitorStatusInjector } from "./monitor-status-injector"
 import { createLegacyToolContext, toPreviewResult } from "./preview-tool"
 
 const MONITOR_TOOL_NAMES = ["monitor_start", "monitor_stop", "monitor_list", "monitor_output"] as const
@@ -269,35 +270,39 @@ export async function registerMonitorTools(
   }
 
   let registration: { dispose(): Promise<void> } | undefined
+  let statusCleanup: Plugin.Cleanup | undefined
   const closeAllInjectors = () => {
     for (const entry of activeInjectors.values()) entry.close()
     activeInjectors.clear()
   }
-  const cleanup = async () => {
-    if (!active) return
-    active = false
+  const teardown = async () => {
     stop.abort()
     closeAllInjectors()
     const results = await Promise.allSettled([
       watching,
+      statusCleanup ? Promise.resolve().then(() => statusCleanup?.()) : undefined,
       Promise.resolve().then(() => registration?.dispose()),
       manager.shutdown(),
     ])
-    const errors = results.flatMap((result) => (result.status === "rejected" ? [result.reason] : []))
+    return results.flatMap((result) => (result.status === "rejected" ? [result.reason] : []))
+  }
+  const cleanup = async () => {
+    if (!active) return
+    active = false
+    const errors = await teardown()
     if (errors.length > 0) throw new AggregateError(errors, "OpenCode 2 monitor tools cleanup failed")
   }
 
   try {
+    statusCleanup = await registerMonitorStatusInjector(ctx, config, manager)
     registration = await ctx.tool.transform((editor: ToolEditor) => {
       for (const name of enabledNames) {
         editor.add(tools[name])
       }
     })
   } catch (error) {
-    stop.abort()
-    closeAllInjectors()
-    const results = await Promise.allSettled([watching, manager.shutdown()])
-    const rollbackErrors = results.flatMap((result) => (result.status === "rejected" ? [result.reason] : []))
+    active = false
+    const rollbackErrors = await teardown()
     if (rollbackErrors.length > 0) {
       throw new AggregateError([error, ...rollbackErrors], "OpenCode 2 monitor tools setup and cleanup failed")
     }

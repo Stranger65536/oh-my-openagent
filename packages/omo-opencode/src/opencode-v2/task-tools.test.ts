@@ -59,6 +59,7 @@ async function setupTools(storage: string, extra: Record<string, unknown> = {}) 
     sisyphus: { tasks: { storage_path: storage } },
     ...extra,
   } as OhMyOpenCodeConfig
+  writeProjectConfig(directory, config)
   const cleanup = await registerTaskTools(
     { location: { directory }, tool: host.tool } as Pick<Plugin.Context, "location" | "tool">,
     config,
@@ -114,12 +115,17 @@ describe("OpenCode 2 preview task tools", () => {
     const config = { experimental: { task_system: true } } as OhMyOpenCodeConfig
 
     //#when
-    for (const disabledConfig of [undefined, {}, { experimental: {} }, { experimental: { task_system: false } }]) {
-      expect(await registerTaskTools(ctx, disabledConfig as OhMyOpenCodeConfig | undefined)).toBeUndefined()
+    writeProjectConfig(directory, { experimental: { task_system: false } })
+    expect(await registerTaskTools(ctx, undefined)).toBeUndefined()
+    for (const disabledConfig of [{}, { experimental: {} }, { experimental: { task_system: false } }]) {
+      const disabledCleanup = await registerTaskTools(ctx, disabledConfig as OhMyOpenCodeConfig)
+      expect(disabledCleanup).toBeDefined()
+      expect(snapshotToolNames(host)).toEqual([])
+      await disabledCleanup?.()
     }
-    expect(snapshotToolNames(host)).toEqual([])
     expect(host.registeredTransforms()).toBe(0)
 
+    writeProjectConfig(directory, { experimental: { task_system: true } })
     const cleanup = await registerTaskTools(ctx, config)
     const v1 = [
       ["task_create", createTaskCreateTool(config)],
@@ -148,6 +154,10 @@ describe("OpenCode 2 preview task tools", () => {
     const ctx = { location: { directory }, tool: host.tool } as Pick<Plugin.Context, "location" | "tool">
 
     //#when
+    writeProjectConfig(directory, {
+      experimental: { task_system: true },
+      disabled_tools: ["task_create", "task_update"],
+    })
     const cleanup = await registerTaskTools(ctx, {
       experimental: { task_system: true },
       disabled_tools: ["task_create", "task_update"],
@@ -158,11 +168,17 @@ describe("OpenCode 2 preview task tools", () => {
     await cleanup?.()
     expect(snapshotToolNames(host)).toEqual([])
 
-    const allDisabled = await registerTaskTools(createContext(directory), {
+    writeProjectConfig(directory, {
+      experimental: { task_system: true },
+      disabled_tools: [...TASK_TOOL_NAMES],
+    })
+    const allDisabled = await registerTaskTools(ctx, {
       experimental: { task_system: true },
       disabled_tools: [...TASK_TOOL_NAMES],
     } as OhMyOpenCodeConfig)
-    expect(allDisabled).toBeUndefined()
+    expect(allDisabled).toBeDefined()
+    expect(snapshotToolNames(host)).toEqual([])
+    await allDisabled?.()
   })
 
   test("does not register task tools for non-local workspaces", async () => {
@@ -407,6 +423,7 @@ describe("OpenCode 2 preview task tools", () => {
         experimental: { task_system: true },
         sisyphus: { tasks: { task_list_id: "Sprint List 7" } },
       } as OhMyOpenCodeConfig
+      writeProjectConfig(projectDir, config)
       const cleanup = await registerTaskTools(
         { location: { directory: projectDir }, tool: host.tool } as Pick<Plugin.Context, "location" | "tool">,
         config,

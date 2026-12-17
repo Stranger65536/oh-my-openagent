@@ -265,6 +265,133 @@ describe("OpenCode 2 message history sanitizer", () => {
     expect(result.messages[1]).toBe(hostedAssistant)
   })
 
+  test("preserves provider-executed tool results in standalone tool messages", () => {
+    // given
+    const hostedResult = toolResult("hosted_1", "web_search", { providerExecuted: true })
+    const hostedTool = tool([hostedResult])
+    const standalone = [user("search"), hostedTool]
+    const hostedCall = toolCall("hosted_1", "web_search", { providerExecuted: true })
+    const hostedAssistant = assistant([hostedCall, { type: "text", text: "searched" }], { id: "msg_hosted" })
+    const afterAssistant = [user("search"), hostedAssistant, tool([hostedResult])]
+
+    // when
+    const first = sanitizeMessageHistory(standalone)
+    const second = sanitizeMessageHistory(afterAssistant)
+
+    // then
+    expect(first.changed).toBe(false)
+    expect(first.messages).toBe(standalone)
+    expect(first.messages[1]).toBe(hostedTool)
+    expect(first.issues).toEqual({ unpairedToolCalls: [], orphanToolResults: [], emptyAssistantMessages: [] })
+    expect(second.changed).toBe(false)
+    expect(second.messages).toBe(afterAssistant)
+    expect(second.messages[2].content[0]).toBe(hostedResult)
+    expect(second.issues).toEqual({ unpairedToolCalls: [], orphanToolResults: [], emptyAssistantMessages: [] })
+  })
+
+  test("preserves provider-executed results mixed with non-provider orphan results and drops emptied tool messages", () => {
+    // given
+    const localResult = toolResult("call_kept")
+    const hostedResult = toolResult("hosted_1", "web_search", { providerExecuted: true })
+    const orphanResult = toolResult("call_orphan")
+    const orphanOnly = toolResult("call_orphan_two")
+    const assistantMessage = assistant([{ type: "text", text: "working" }, toolCall("call_kept")], {
+      id: "msg_assistant",
+    })
+    const mixedTool = tool([localResult, hostedResult, orphanResult])
+    const orphanTool = tool([orphanOnly])
+    const messages = [user("run"), assistantMessage, mixedTool, orphanTool, assistant([{ type: "text", text: "done" }])]
+    const snapshot = structuredClone(messages)
+
+    // when
+    const result = sanitizeMessageHistory(messages)
+
+    // then
+    expect(result.changed).toBe(true)
+    expect(result.issues.unpairedToolCalls).toEqual([])
+    expect(result.issues.orphanToolResults).toEqual([
+      { callID: "call_orphan", name: "read", messageIndex: 2 },
+      { callID: "call_orphan_two", name: "read", messageIndex: 3 },
+    ])
+    expect(result.messages).toHaveLength(4)
+    expect(result.messages[0]).toBe(messages[0])
+    expect(result.messages[1]).toBe(assistantMessage)
+    expect(result.messages[2]).not.toBe(mixedTool)
+    expect(result.messages[2].content).toEqual([localResult, hostedResult])
+    expect(result.messages[2].content[0]).toBe(localResult)
+    expect(result.messages[2].content[1]).toBe(hostedResult)
+    expect(result.messages[3]).toBe(messages[4])
+    expect(messages).toEqual(snapshot)
+  })
+
+  test("preserves standalone provider-executed results mixed with non-provider orphans in order", () => {
+    // given
+    const hostedFirst = toolResult("hosted_1", "web_search", { providerExecuted: true })
+    const orphan = toolResult("call_orphan")
+    const hostedSecond = toolResult("hosted_2", "web_search", { providerExecuted: true })
+    const mixedTool = tool([hostedFirst, orphan, hostedSecond])
+    const messages = [user("search"), mixedTool]
+
+    // when
+    const result = sanitizeMessageHistory(messages)
+
+    // then
+    expect(result.changed).toBe(true)
+    expect(result.issues.unpairedToolCalls).toEqual([])
+    expect(result.issues.orphanToolResults).toEqual([{ callID: "call_orphan", name: "read", messageIndex: 1 }])
+    expect(result.messages).toHaveLength(2)
+    expect(result.messages[1]).not.toBe(mixedTool)
+    expect(result.messages[1].content).toEqual([hostedFirst, hostedSecond])
+    expect(result.messages[1].content[0]).toBe(hostedFirst)
+    expect(result.messages[1].content[1]).toBe(hostedSecond)
+    expect(mixedTool.content).toEqual([hostedFirst, orphan, hostedSecond])
+  })
+
+  test("does not pair a local tool call with a provider-executed result", () => {
+    // given
+    const assistantMessage = assistant([{ type: "text", text: "working" }, toolCall("call_shared")], {
+      id: "msg_assistant",
+    })
+    const providerResult = toolResult("call_shared", "web_search", { providerExecuted: true })
+    const toolMessage = tool([providerResult])
+    const messages = [user("run"), assistantMessage, toolMessage]
+
+    // when
+    const result = sanitizeMessageHistory(messages)
+
+    // then
+    expect(result.changed).toBe(true)
+    expect(result.issues.unpairedToolCalls).toEqual([
+      { callID: "call_shared", name: "read", messageIndex: 1, messageID: "msg_assistant" },
+    ])
+    expect(result.issues.orphanToolResults).toEqual([])
+    expect(result.messages).toHaveLength(3)
+    expect(result.messages[1].content).toEqual([{ type: "text", text: "working" }])
+    expect(result.messages[2]).toBe(toolMessage)
+  })
+
+  test("never mutates provider-executed standalone results and is idempotent", () => {
+    // given
+    const hosted = toolResult("hosted_1", "web_search", { providerExecuted: true })
+    const orphan = toolResult("call_orphan")
+    const mixedTool = tool([hosted, orphan])
+    const messages = [user("search"), assistant([{ type: "text", text: "ready" }]), mixedTool]
+    const snapshot = structuredClone(messages)
+
+    // when
+    const first = sanitizeMessageHistory(messages)
+    const second = sanitizeMessageHistory(first.messages)
+
+    // then
+    expect(messages).toEqual(snapshot)
+    expect(first.changed).toBe(true)
+    expect(first.messages[2].content).toEqual([hosted])
+    expect(first.messages[2].content[0]).toBe(hosted)
+    expect(second.changed).toBe(false)
+    expect(second.messages).toBe(first.messages)
+    expect(second.issues).toEqual({ unpairedToolCalls: [], orphanToolResults: [], emptyAssistantMessages: [] })
+  })
+
   test("removes non-provider-executed assistant tool results as orphan results", () => {
     // given
     const messages = [
@@ -390,6 +517,49 @@ describe("OpenCode 2 message history preview registration", () => {
     expect(host.getCalls()).toBe(1)
     expect(event.messages).toBe(messages)
     expect(event.messages).toEqual(messages)
+    await cleanup?.()
+  })
+
+  test("repairs mixed provider-executed and orphan standalone tool results in a main session", async () => {
+    // given
+    const host = createContextHost()
+    const cleanup = await registerMessageHistoryValidation({ session: host.session }, {})
+    const hosted = toolResult("hosted_1", "web_search", { providerExecuted: true })
+    const orphan = toolResult("call_orphan")
+    const messages = [user("run"), tool([hosted, orphan])]
+    const event = contextEvent(messages)
+
+    // when
+    await host.dispatch(event)
+
+    // then
+    expect(event.messages).not.toBe(messages)
+    expect(event.messages).toHaveLength(2)
+    expect(event.messages[1].content).toEqual([hosted])
+    expect(event.messages[1].content[0]).toBe(hosted)
+    expect(messages[1].content).toEqual([hosted, orphan])
+    await cleanup?.()
+  })
+
+  test("diagnoses a child session with provider-executed standalone results and orphans without mutating history", async () => {
+    // given
+    const host = createContextHost({ parentID: "ses_parent" })
+    const cleanup = await registerMessageHistoryValidation({ session: host.session }, {})
+    const messages = [
+      user("run"),
+      assistant([toolCall("call_missing")]),
+      tool([toolResult("hosted_1", "web_search", { providerExecuted: true }), toolResult("call_orphan")]),
+    ]
+    const event = contextEvent(messages, "ses_child")
+
+    // when
+    await host.dispatch(event)
+
+    // then
+    expect(host.getCalls()).toBe(1)
+    expect(event.messages).toBe(messages)
+    expect(event.messages).toEqual(messages)
+    expect(event.messages[2]).toBe(messages[2])
     await cleanup?.()
   })
 

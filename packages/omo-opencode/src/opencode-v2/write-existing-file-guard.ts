@@ -6,6 +6,7 @@ import type { Plugin } from "@opencode/plugin"
 import type { Info, ToolHooks } from "@opencode/plugin/promise/tool"
 import { z } from "zod"
 import type { OhMyOpenCodeConfig } from "../config"
+import { rememberLatest } from "../shared/remember-latest"
 
 const MAX_SESSIONS = 256
 const MAX_PATHS_PER_SESSION = 1024
@@ -64,14 +65,6 @@ function readVersion(path: string): string | undefined {
     // If metadata cannot be confirmed, the Read cannot establish a grant.
     return undefined
   }
-}
-
-function rememberLatest<Key, Value>(map: Map<Key, Value>, key: Key, value: Value, limit: number) {
-  map.delete(key)
-  map.set(key, value)
-  if (map.size <= limit) return
-  const oldest = map.keys().next()
-  if (!oldest.done) map.delete(oldest.value)
 }
 
 function readCallKey(event: ToolHooks["execute.before"] | ToolHooks["execute.after"]): string {

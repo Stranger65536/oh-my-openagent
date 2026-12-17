@@ -140,7 +140,7 @@ function fixture(options: {
   const contextErrors = new Map<string, Error>()
   const contextGates = new Map<string, PromiseWithResolvers<void>>()
   const contextStarted = new Map<string, PromiseWithResolvers<void>>()
-  const sessionOverrides = new Map<string, { parentID?: string } | Error>()
+  const sessionOverrides = new Map<string, { parentID?: string; revert?: { messageID: string } } | Error>()
   const syntheticCalls: SyntheticInput[] = []
   let syntheticError: Error | undefined
   let syntheticGate: PromiseWithResolvers<void> | undefined
@@ -229,7 +229,7 @@ function fixture(options: {
       return { gate, started: started.promise }
     },
     setSessionError(sessionID: string, error: Error) { sessionOverrides.set(sessionID, error) },
-    setSession(sessionID: string, override: { parentID?: string }) { sessionOverrides.set(sessionID, override) },
+    setSession(sessionID: string, override: { parentID?: string; revert?: { messageID: string } }) { sessionOverrides.set(sessionID, override) },
     dispatchPrompt(sessionID: SessionPrompt["sessionID"], text: string, messageID = "msg_1") {
       const event: SessionPrompt = {
         sessionID,
@@ -618,6 +618,191 @@ describe("OpenCode 2 preview goal continuation", () => {
     await host.dispatchIdle(sessionA)
     expect(host.syntheticCalls).toHaveLength(2)
     expect(host.controller.getGoal(sessionA)?.id).toBe(goal.id)
+  })
+
+  test("#given reverted stop, error, aborted, unresolved or skip-agent turns after a staged revert boundary #when idle fires #then the visible completed turn admits continuation and the goal stays active", async () => {
+    const host = await mounted()
+    onTestFinished(() => host.cleanup())
+    const cases: Array<{ sessionID: SessionPrompt["sessionID"]; messages: Stored[]; boundary: string }> = [
+      {
+        sessionID: "ses_reverted_stop" as SessionPrompt["sessionID"],
+        messages: [
+          userMessage("Start", 1),
+          completedAssistant({ id: "msg_stop_a1" }),
+          userMessage("/stop-continuation", 2, "msg_stop_boundary"),
+          completedAssistant({ id: "msg_stop_a2" }),
+        ],
+        boundary: "msg_stop_boundary",
+      },
+      {
+        sessionID: "ses_reverted_error" as SessionPrompt["sessionID"],
+        messages: [
+          userMessage("Start", 1),
+          completedAssistant({ id: "msg_error_a1" }),
+          completedAssistant({
+            id: "msg_error_boundary",
+            error: { type: "api_error", message: "reverted failure" },
+          }),
+        ],
+        boundary: "msg_error_boundary",
+      },
+      {
+        sessionID: "ses_reverted_aborted" as SessionPrompt["sessionID"],
+        messages: [
+          userMessage("Start", 1),
+          completedAssistant({ id: "msg_abort_a1" }),
+          completedAssistant({
+            id: "msg_abort_boundary",
+            error: { type: "aborted", message: "reverted abort" },
+          }),
+        ],
+        boundary: "msg_abort_boundary",
+      },
+      {
+        sessionID: "ses_reverted_finish_error" as SessionPrompt["sessionID"],
+        messages: [
+          userMessage("Start", 1),
+          completedAssistant({ id: "msg_finish_a1" }),
+          completedAssistant({ id: "msg_finish_boundary", finish: "error" }),
+        ],
+        boundary: "msg_finish_boundary",
+      },
+      {
+        sessionID: "ses_reverted_question" as SessionPrompt["sessionID"],
+        messages: [
+          userMessage("Start", 1),
+          completedAssistant({ id: "msg_question_a1" }),
+          completedAssistant({
+            id: "msg_question_boundary",
+            finish: "tool-calls",
+            content: [
+              {
+                type: "tool",
+                id: "call_q",
+                name: "question",
+                state: { status: "running", input: {}, metadata: {} },
+                time: { created: 1 },
+              },
+            ],
+          }),
+        ],
+        boundary: "msg_question_boundary",
+      },
+      {
+        sessionID: "ses_reverted_running_tool" as SessionPrompt["sessionID"],
+        messages: [
+          userMessage("Start", 1),
+          completedAssistant({ id: "msg_running_a1" }),
+          completedAssistant({
+            id: "msg_running_boundary",
+            finish: "tool-calls",
+            content: [
+              {
+                type: "tool",
+                id: "call_r",
+                name: "read",
+                state: { status: "running", input: {}, metadata: {} },
+                time: { created: 1 },
+              },
+            ],
+          }),
+        ],
+        boundary: "msg_running_boundary",
+      },
+      {
+        sessionID: "ses_reverted_skip_agent" as SessionPrompt["sessionID"],
+        messages: [
+          userMessage("Start", 1),
+          completedAssistant({ id: "msg_skip_a1" }),
+          completedAssistant({ id: "msg_skip_boundary", agent: Agent.ID.make("prometheus") }),
+        ],
+        boundary: "msg_skip_boundary",
+      },
+    ]
+
+    const goals = new Map<string, { id: string; objective: string }>()
+    for (const spec of cases) {
+      const goal = host.controller.setGoal(spec.sessionID, `Ship ${spec.sessionID}`)
+      goals.set(spec.sessionID, goal)
+      host.stored.set(spec.sessionID, spec.messages)
+      host.setSession(spec.sessionID, { revert: { messageID: spec.boundary } })
+    }
+    for (const spec of cases) {
+      await host.dispatchIdle(spec.sessionID)
+    }
+
+    expect(host.syntheticCalls).toHaveLength(cases.length)
+    expect(host.syntheticCalls.map((call) => call.sessionID)).toEqual(cases.map((spec) => spec.sessionID))
+    for (const spec of cases) {
+      const goal = goals.get(spec.sessionID)
+      expect(host.controller.getGoal(spec.sessionID)?.id, spec.sessionID).toBe(goal?.id)
+      expect(host.controller.getGoal(spec.sessionID)?.objective, spec.sessionID).toBe(goal?.objective)
+      expect(host.controller.getGoal(spec.sessionID)?.status, spec.sessionID).toBe("active")
+    }
+  })
+
+  test("#given a visible stored stop before the staged revert boundary #when idle fires #then the goal is cleared and no continuation is admitted", async () => {
+    const host = await mounted()
+    const goal = host.controller.setGoal(sessionA, "Ship visible stop")
+    host.stored.set(sessionA, [
+      userMessage("Ship it", 1),
+      completedAssistant({ id: "msg_a1" }),
+      userMessage("/stop-continuation", goal.updatedAt * 1000 + 1_000, "msg_stop_visible"),
+      completedAssistant({ id: "msg_revert_boundary" }),
+    ])
+    host.setSession(sessionA, { revert: { messageID: "msg_revert_boundary" } })
+    onTestFinished(() => host.cleanup())
+
+    await host.dispatchIdle(sessionA)
+
+    expect(host.syntheticCalls).toHaveLength(0)
+    expect(host.controller.getGoal(sessionA)).toBeNull()
+  })
+
+  test("#given a staged revert boundary missing from the transcript #when idle fires #then continuation fails closed and the goal stays active", async () => {
+    const host = await mounted()
+    const goal = host.controller.setGoal(sessionA, "Ship missing boundary")
+    host.stored.set(sessionA, completedTurn())
+    host.setSession(sessionA, { revert: { messageID: "msg_missing" } })
+    onTestFinished(() => host.cleanup())
+
+    await host.dispatchIdle(sessionA)
+
+    expect(host.syntheticCalls).toHaveLength(0)
+    expect(host.controller.getGoal(sessionA)).toEqual(goal)
+    expect(goalExists(host.directory, sessionA)).toBe(true)
+  })
+
+  test("#given staged revert sessions #when idle and cleanup run #then revert handling is session-isolated and stops after cleanup", async () => {
+    const host = await mounted()
+    const goalA = host.controller.setGoal(sessionA, "Ship A with reverted stop")
+    const goalB = host.controller.setGoal(sessionB, "Ship B with missing boundary")
+    host.stored.set(sessionA, [
+      userMessage("Ship A", 1),
+      completedAssistant({ id: "msg_a1" }),
+      userMessage("/stop-continuation", 2, "msg_a_stop"),
+      completedAssistant({ id: "msg_a2" }),
+    ])
+    host.setSession(sessionA, { revert: { messageID: "msg_a_stop" } })
+    host.stored.set(sessionB, completedTurn())
+    host.setSession(sessionB, { revert: { messageID: "msg_missing_b" } })
+    onTestFinished(() => host.cleanup())
+
+    await host.dispatchIdle(sessionA)
+    await host.dispatchIdle(sessionB)
+    expect(host.syntheticCalls).toHaveLength(1)
+    expect(host.syntheticCalls[0]?.sessionID).toBe(sessionA)
+    expect(host.controller.getGoal(sessionA)?.id).toBe(goalA.id)
+    expect(host.controller.getGoal(sessionB)?.id).toBe(goalB.id)
+    expect(host.controller.getGoal(sessionB)?.status).toBe("active")
+
+    await host.cleanup()
+    expect(host.events.subscriberCount()).toBe(0)
+    await host.dispatchIdle(sessionA)
+    await host.dispatchIdle(sessionB)
+    expect(host.syntheticCalls).toHaveLength(1)
+    expect(host.controller.getGoal(sessionA)?.status).toBe("active")
+    expect(host.controller.getGoal(sessionB)?.status).toBe("active")
   })
 
   test("#when a session is deleted #then its goal and state are cleared without touching another session", async () => {

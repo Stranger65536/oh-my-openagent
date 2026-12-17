@@ -1,4 +1,3 @@
-import { isPlainRecord } from "@oh-my-opencode/utils/record-type-guard"
 import type { Plugin } from "@opencode/plugin"
 import type { SessionIdle } from "@opencode/plugin/promise/session"
 import type { OhMyOpenCodeConfig } from "../config"
@@ -12,7 +11,13 @@ import {
   type StoredMessage,
   type StoredUser,
 } from "./continuation-guards"
-import { extractNativeTodos, formatTodoLines, visibleMessagesBeforeRevert, type NativeTodo } from "./native-todos"
+import {
+  extractNativeTodos,
+  formatTodoLines,
+  revertBoundaryFrom,
+  visibleMessagesBeforeRevert,
+  type NativeTodo,
+} from "./native-todos"
 
 const MAX_TRACKED_SESSIONS = 256
 const HOOK_NAME = "todo-continuation"
@@ -49,13 +54,6 @@ function findStoredStopAfterLatestTodo(messages: readonly StoredMessage[]): Stor
     if (isLiteralStopContinuation(message.text)) return message
   }
   return undefined
-}
-
-function revertBoundaryFrom(session: unknown): string | undefined {
-  if (!isPlainRecord(session) || !isPlainRecord(session.revert) || typeof session.revert.messageID !== "string") {
-    return undefined
-  }
-  return session.revert.messageID
 }
 
 export function buildTodoContinuationPrompt(todos: readonly NativeTodo[]): string {

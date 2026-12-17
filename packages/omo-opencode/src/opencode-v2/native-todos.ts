@@ -76,6 +76,13 @@ function normalizeTodos(raw: readonly unknown[]): NativeTodo[] | undefined {
   return normalized
 }
 
+export function revertBoundaryFrom(session: unknown): string | undefined {
+  if (!isPlainRecord(session) || !isPlainRecord(session.revert) || typeof session.revert.messageID !== "string") {
+    return undefined
+  }
+  return session.revert.messageID
+}
+
 export function visibleMessagesBeforeRevert<T extends { readonly id: unknown }>(
   messages: readonly T[],
   revertBoundary: string | undefined,

@@ -27,7 +27,15 @@ function createHost(directory: string, models = [availableModel], defaultAgent =
   let replay: ((editor: AgentEditor) => void) | undefined
   let duringTransform: (() => void) | undefined
   let catalog = models
-  let notify: ((event: { type: string; location: { directory: string } }) => void) | undefined
+  const subscribers = new Set<{
+    types: readonly string[]
+    push: (event: { type: string; location: { directory: string } }) => void
+  }>()
+  const notify = (event: { type: string; location: { directory: string } }) => {
+    for (const subscriber of subscribers) {
+      if (subscriber.types.includes(event.type)) subscriber.push(event)
+    }
+  }
   let finishRefresh: (() => void) | undefined
   const tools = createToolHookTestHost(nativeTools)
   const sessions = createSessionHookTestHost()
@@ -93,13 +101,14 @@ function createHost(directory: string, models = [availableModel], defaultAgent =
     mcp: createMcpTestHost().mcp,
     event: {
       async *subscribe({ signal, types }: { signal: AbortSignal; types: string[] }) {
-        if (!types.includes("config.updated")) return
         while (!signal.aborted) {
           const pending = Promise.withResolvers<{ type: string; location: { directory: string } } | undefined>()
           const abort = () => pending.resolve(undefined)
           signal.addEventListener("abort", abort, { once: true })
-          notify = pending.resolve
+          const subscriber = { types, push: pending.resolve }
+          subscribers.add(subscriber)
           const event = await pending.promise
+          subscribers.delete(subscriber)
           signal.removeEventListener("abort", abort)
           if (event) yield event
         }
@@ -144,7 +153,7 @@ function createHost(directory: string, models = [availableModel], defaultAgent =
       duringTransform = callback
     },
     emit(type: string, location = directory) {
-      notify?.({ type, location: { directory: location } })
+      notify({ type, location: { directory: location } })
     },
     async expectRefresh(trigger: () => void | Promise<void>) {
       const { promise, resolve } = Promise.withResolvers<boolean>()
@@ -160,7 +169,7 @@ function createHost(directory: string, models = [availableModel], defaultAgent =
     },
     changeCatalog(models: typeof catalog) {
       catalog = models
-      notify?.({ type: "model.updated", location: { directory } })
+      notify({ type: "model.updated", location: { directory } })
     },
   }
 }

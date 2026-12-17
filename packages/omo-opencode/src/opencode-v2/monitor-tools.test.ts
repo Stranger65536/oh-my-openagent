@@ -1,12 +1,19 @@
 import { describe, expect, onTestFinished, test } from "bun:test"
+import type { Plugin } from "@opencode/plugin"
+import type { SessionContext } from "@opencode/plugin/promise/session"
 import { CallID, type ToolContext } from "@opencode/plugin/promise/tool"
 import { z } from "zod"
-import type { Plugin } from "@opencode/plugin"
 import type { OhMyOpenCodeConfig } from "../config"
 import type { MonitorManagerDeps } from "../features/monitor/manager"
 import type { MonitoredProcess } from "../features/monitor/process"
 import { unsafeTestValue } from "../../../../test-support/unsafe-test-value"
 import { registerMonitorTools, type MonitorToolsDeps } from "./monitor-tools"
+import {
+  createMonitorTestConfig as createConfig,
+  createMonitorTestContext as createContextEvent,
+  monitorStatusLines as statusLines,
+} from "./monitor-test-support"
+import { createSessionHookTestHost } from "./session-hook-test-host"
 import { createToolHookTestHost } from "./tool-hook-test-host"
 
 type TestEvent = {
@@ -32,28 +39,6 @@ type FakeProcess = MonitoredProcess & {
   stdoutController: ReadableStreamDefaultController<Uint8Array>
   stderrController: ReadableStreamDefaultController<Uint8Array>
   finish(result: { code: number | null; signal: string | null }): void
-}
-
-function createConfig(overrides: {
-  monitor?: Partial<NonNullable<OhMyOpenCodeConfig["monitor"]>>
-  disabled_tools?: string[]
-} = {}): OhMyOpenCodeConfig {
-  return unsafeTestValue<OhMyOpenCodeConfig>({
-    monitor: {
-      enabled: true,
-      live_mode_enabled: false,
-      max_monitors_per_session: 3,
-      max_runtime_ms: 60_000,
-      batch_max_lines: 50,
-      batch_max_bytes: 16_384,
-      flush_interval_ms: 1000,
-      ring_max_lines: 20,
-      line_max_bytes: 1024,
-      pattern_max_length: 512,
-      ...overrides.monitor,
-    },
-    ...(overrides.disabled_tools ? { disabled_tools: overrides.disabled_tools } : {}),
-  })
 }
 
 function createFakeScheduler() {
@@ -224,6 +209,19 @@ function createSessionHost() {
   const sessions = new Map<string, { id: string; parentID?: string } | Error>()
   const getCalls: string[] = []
   const syntheticCalls: SyntheticInput[] = []
+  const hookHost = createSessionHookTestHost()
+  const hookCalls: string[] = []
+  const hookDisposals: string[] = []
+  const hook: Plugin.Context["session"]["hook"] = async (name, handler) => {
+    hookCalls.push(String(name))
+    const registration = await hookHost.session.hook(name, handler)
+    return {
+      async dispose() {
+        hookDisposals.push(String(name))
+        await registration.dispose()
+      },
+    }
+  }
   const syntheticWaiters = new Set<() => void>()
   let syntheticHandler: ((input: SyntheticInput) => Promise<unknown>) | undefined
   const notifySynthetic = () => {
@@ -250,10 +248,15 @@ function createSessionHost() {
           time: { created: 0 },
         }
       },
+      hook,
+      context: hookHost.session.context,
     },
     sessions,
     getCalls,
     syntheticCalls,
+    hookCalls,
+    hookDisposals,
+    dispatch: hookHost.dispatch,
     nextSynthetic(count = syntheticCalls.length + 1): Promise<void> {
       return new Promise<void>((resolve) => {
         const check = () => {
@@ -416,10 +419,11 @@ describe("OpenCode 2 preview monitor tools", () => {
 
   test("does not register without monitor.enabled or when every tool is disabled", async () => {
     const tools = createToolHookTestHost()
+    const sessions = createSessionHost()
     const ctx = unsafeTestValue<Plugin.Context>({
       location: { directory: "/repo" },
       tool: tools.tool,
-      session: createSessionHost().session,
+      session: sessions.session,
       event: createEventHost().event,
     })
     expect(await registerMonitorTools(ctx, undefined)).toBeUndefined()
@@ -427,6 +431,7 @@ describe("OpenCode 2 preview monitor tools", () => {
     expect(await registerMonitorTools(ctx, createConfig({ disabled_tools: [...TOOL_NAMES] }))).toBeUndefined()
     expect(tools.snapshot().size).toBe(0)
     expect(tools.registeredTransforms()).toBe(0)
+    expect(sessions.hookCalls).toEqual([])
   })
 
   test("maps monitor_start permission to ctx.permission.assert and starts once", async () => {
@@ -595,15 +600,17 @@ describe("OpenCode 2 preview monitor tools", () => {
 
   test("does not register monitor tools for non-local workspaces", async () => {
     const tools = createToolHookTestHost()
+    const sessions = createSessionHost()
     const ctx = unsafeTestValue<Plugin.Context>({
       location: { directory: "/repo", workspaceID: "wrk_fixture" },
       tool: tools.tool,
-      session: createSessionHost().session,
+      session: sessions.session,
       event: createEventHost().event,
     })
     expect(await registerMonitorTools(ctx, createConfig())).toBeUndefined()
     expect(tools.snapshot().size).toBe(0)
     expect(tools.registeredTransforms()).toBe(0)
+    expect(sessions.hookCalls).toEqual([])
   })
 
   test("stops a pending monitor_start when cleanup or session deletion wins the race", async () => {
@@ -710,13 +717,18 @@ describe("OpenCode 2 preview monitor tools", () => {
     expect(fixture.events.listenerCount()).toBe(0)
     expect([...fixture.tools.snapshot().keys()]).toEqual([])
     expect(fixture.scheduler.activeCount()).toBe(0)
+    expect(fixture.sessions.hookCalls).toEqual(["context"])
+    expect(fixture.sessions.hookDisposals).toEqual(["context"])
     await fixture.cleanup()
+    expect(fixture.sessions.hookDisposals).toEqual(["context"])
   })
 
   test("rolls back the event watcher and manager when tool registration fails", async () => {
+    // given
     const events = createEventHost()
     const processes = createFakeProcessHost()
     const tools = createToolHookTestHost()
+    const sessions = createSessionHost()
     const failure = new Error("monitor tool transform failed")
     const ctx = unsafeTestValue<Plugin.Context>({
       location: { directory: "/repo" },
@@ -726,17 +738,142 @@ describe("OpenCode 2 preview monitor tools", () => {
           throw failure
         },
       },
-      session: createSessionHost().session,
+      session: sessions.session,
       event: events.event,
     })
-    await expect(
-      registerMonitorTools(ctx, createConfig(), {
-        spawnMonitoredProcess: processes.spawnMonitoredProcess,
-        registerManagerForCleanup: () => {},
-        unregisterManagerForCleanup: () => {},
-        log: () => {},
-      }),
-    ).rejects.toBe(failure)
+
+    // when
+    const setup = registerMonitorTools(ctx, createConfig(), {
+      spawnMonitoredProcess: processes.spawnMonitoredProcess,
+      registerManagerForCleanup: () => {},
+      unregisterManagerForCleanup: () => {},
+      log: () => {},
+    })
+
+    // then
+    await expect(setup).rejects.toBe(failure)
     expect(events.listenerCount()).toBe(0)
+    expect(sessions.hookCalls).toEqual(["context"])
+    expect(sessions.hookDisposals).toEqual(["context"])
+  })
+
+  test("rolls back the event watcher and manager when status hook registration fails", async () => {
+    // given
+    const events = createEventHost()
+    const processes = createFakeProcessHost()
+    const tools = createToolHookTestHost()
+    const sessions = createSessionHost()
+    const failure = new Error("monitor status hook registration failed")
+    const hook: Plugin.Context["session"]["hook"] = async (name, handler) => {
+      if (name === "context") throw failure
+      return sessions.session.hook(name, handler)
+    }
+    const ctx = unsafeTestValue<Plugin.Context>({
+      location: { directory: "/repo" },
+      tool: tools.tool,
+      session: { ...sessions.session, hook },
+      event: events.event,
+    })
+    let unregisterCalls = 0
+
+    // when
+    const setup = registerMonitorTools(ctx, createConfig(), {
+      spawnMonitoredProcess: processes.spawnMonitoredProcess,
+      registerManagerForCleanup: () => {},
+      unregisterManagerForCleanup: () => {
+        unregisterCalls += 1
+      },
+      log: () => {},
+    })
+
+    // then
+    await expect(setup).rejects.toBe(failure)
+    expect(events.listenerCount()).toBe(0)
+    expect(tools.snapshot().size).toBe(0)
+    expect(tools.registeredTransforms()).toBe(0)
+    expect(unregisterCalls).toBe(1)
+  })
+
+  test("injects and updates active monitor status through the shared manager and removes it after stop or exit", async () => {
+    // given
+    const fixture = await createFixture()
+    await fixture.execute("monitor_start", { command: "echo SECRET_HOST_COMMAND", label: "first watcher" })
+    const event = createContextEvent()
+    const humanMessages = structuredClone(event.messages)
+
+    // when
+    await fixture.sessions.dispatch("context", event)
+
+    // then
+    expect(statusLines(event)).toEqual([
+      "Active monitors: mon_1 (first watcher, running, 0 matched) - call monitor_stop to stop",
+    ])
+    expect(statusLines(event)[0]).not.toContain("SECRET_HOST_COMMAND")
+    expect(event.messages).toEqual(humanMessages)
+
+    await fixture.sessions.dispatch("context", event)
+    expect(statusLines(event)).toHaveLength(1)
+
+    const freshTurn = createContextEvent()
+    await fixture.sessions.dispatch("context", freshTurn)
+    expect(statusLines(freshTurn)).toHaveLength(1)
+    expect(freshTurn.messages).toEqual(humanMessages)
+
+    const foreign = createContextEvent("ses_other")
+    await fixture.sessions.dispatch("context", foreign)
+    expect(foreign.system).toEqual([])
+
+    await fixture.execute("monitor_start", { command: "echo second", label: "second watcher" })
+    await fixture.sessions.dispatch("context", event)
+    expect(statusLines(event)).toHaveLength(1)
+    expect(statusLines(event)[0]).toBe(
+      "Active monitors: mon_1 (first watcher, running, 0 matched), mon_2 (second watcher, running, 0 matched) - call monitor_stop to stop",
+    )
+
+    await fixture.execute("monitor_stop", { monitor_id: "mon_1" })
+    await fixture.sessions.dispatch("context", event)
+    expect(statusLines(event)).toEqual([
+      "Active monitors: mon_2 (second watcher, running, 0 matched) - call monitor_stop to stop",
+    ])
+
+    const secondProcess = fixture.processes.spawned[1]
+    if (!secondProcess) throw new Error("expected second monitor process")
+    secondProcess.finish({ code: 0, signal: null })
+    let exited = false
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+      await Promise.resolve()
+      const listed = JSON.parse(await fixture.execute("monitor_list", { include_exited: true })) as {
+        monitors: Array<{ id: string; status: string }>
+      }
+      if (listed.monitors.find((monitor) => monitor.id === "mon_2")?.status === "exited") {
+        exited = true
+        break
+      }
+    }
+    expect(exited).toBe(true)
+    await fixture.sessions.dispatch("context", event)
+    expect(statusLines(event)).toEqual([])
+    expect(event.messages).toEqual(humanMessages)
+  })
+
+  test("honors disabled_hooks monitor-status-injector while keeping monitor tools usable", async () => {
+    // given
+    const fixture = await createFixture({
+      config: createConfig({ disabled_hooks: ["monitor-status-injector"] }),
+    })
+    expect([...fixture.tools.snapshot().keys()].sort()).toEqual([...TOOL_NAMES].sort())
+    expect(fixture.sessions.hookCalls).toEqual([])
+
+    // when
+    const started = await fixture.execute("monitor_start", { command: "echo disabled-hook", label: "still works" })
+    const event = createContextEvent()
+    await fixture.sessions.dispatch("context", event)
+
+    // then
+    expect(started).toContain("monitor_id: mon_1")
+    expect(event.system).toEqual([])
+
+    const stopped = await fixture.execute("monitor_stop", { monitor_id: "mon_1" })
+    expect(JSON.parse(stopped)).toEqual({ status: "stopped", monitor_id: "mon_1" })
   })
 })

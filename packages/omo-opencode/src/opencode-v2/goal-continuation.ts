@@ -14,6 +14,7 @@ import {
   type StoredMessage,
   type StoredUser,
 } from "./continuation-guards"
+import { revertBoundaryFrom, visibleMessagesBeforeRevert } from "./native-todos"
 
 const MAX_TRACKED_SESSIONS = 256
 const MAX_STOP_IDS_PER_SESSION = 64
@@ -113,7 +114,13 @@ export async function registerGoalContinuation(
     }
     if (!active || deletedSessions.has(sessionID)) return
 
-    const unhandledStop = findUnhandledStop(goal, messages, handledStops.get(sessionID))
+    const visibleMessages = visibleMessagesBeforeRevert(messages, revertBoundaryFrom(session))
+    if (visibleMessages === undefined) {
+      logSkip(sessionID, "revert-boundary")
+      return
+    }
+
+    const unhandledStop = findUnhandledStop(goal, visibleMessages, handledStops.get(sessionID))
     if (unhandledStop !== undefined) {
       try {
         controller.clearGoal(sessionID)
@@ -128,7 +135,7 @@ export async function registerGoalContinuation(
       return
     }
 
-    const transcriptReason = getContinuationTranscriptSkipReason(messages)
+    const transcriptReason = getContinuationTranscriptSkipReason(visibleMessages)
     if (transcriptReason !== undefined) {
       logSkip(sessionID, transcriptReason)
       return

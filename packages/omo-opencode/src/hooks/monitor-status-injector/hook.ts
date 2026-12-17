@@ -34,7 +34,7 @@ export type MonitorStatusInjectorHook = {
   ) => Promise<void>
 }
 
-const MONITOR_STATUS_PREFIX = "Active monitors:"
+export const MONITOR_STATUS_PREFIX = "Active monitors:"
 
 function resolveSessionID(input: MonitorStatusInjectorInput, messages: MessageWithParts[]): string | undefined {
   if (typeof input.sessionID === "string" && input.sessionID.length > 0) {
@@ -78,7 +78,7 @@ function findInjectedStatusPart(messages: MessageWithParts[]): TransformPart | u
   return undefined
 }
 
-function isActiveMonitor(record: MonitorRecord): boolean {
+export function isActiveMonitor(record: MonitorRecord): boolean {
   return record.status === "running" || record.status === "starting"
 }
 
@@ -86,7 +86,7 @@ function formatMonitorRecord(record: MonitorRecord): string {
   return `${record.id} (${record.label}, ${record.status}, ${record.counters.matchedLines} matched)`
 }
 
-function buildStatusLine(records: MonitorRecord[]): string {
+export function buildStatusLine(records: MonitorRecord[]): string {
   return `${MONITOR_STATUS_PREFIX} ${records.map(formatMonitorRecord).join(", ")} - call monitor_stop to stop`
 }
 

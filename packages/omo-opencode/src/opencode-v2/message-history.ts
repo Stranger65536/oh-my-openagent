@@ -69,7 +69,7 @@ export function sanitizeMessageHistory(messages: ContextMessage[]): MessageHisto
       for (let toolIndex = index + 1; toolIndex < blockEnd; toolIndex += 1) {
         const toolMessage = messages[toolIndex] as ToolMessage
         for (const part of toolMessage.content) {
-          if (isToolResultPart(part)) resultIDs.add(part.id)
+          if (isToolResultPart(part) && part.providerExecuted !== true) resultIDs.add(part.id)
         }
       }
       const callIDs = new Set<string>()
@@ -117,7 +117,7 @@ export function sanitizeMessageHistory(messages: ContextMessage[]): MessageHisto
         const toolMessage = messages[toolIndex] as ToolMessage
         const kept: ToolPart[] = []
         for (const part of toolMessage.content) {
-          if (isToolResultPart(part) && !callIDs.has(part.id)) {
+          if (isToolResultPart(part) && part.providerExecuted !== true && !callIDs.has(part.id)) {
             issues.orphanToolResults.push({ callID: part.id, name: part.name, messageIndex: toolIndex })
             changed = true
             continue
@@ -141,14 +141,25 @@ export function sanitizeMessageHistory(messages: ContextMessage[]): MessageHisto
     }
 
     if (message.role === "tool") {
-      const results = message.content.filter((part): part is ToolPart => isToolResultPart(part))
-      if (results.length === 0) {
-        next.push(message)
-      } else {
-        for (const part of results) {
+      const kept: ToolPart[] = []
+      for (const part of message.content) {
+        if (isToolResultPart(part) && part.providerExecuted !== true) {
           issues.orphanToolResults.push({ callID: part.id, name: part.name, messageIndex: index })
+          changed = true
+          continue
         }
-        changed = true
+        kept.push(part)
+      }
+      if (kept.length === 0) {
+        if (message.content.length === 0) {
+          next.push(message)
+        } else {
+          changed = true
+        }
+      } else if (kept.length !== message.content.length) {
+        next.push({ ...message, content: kept })
+      } else {
+        next.push(message)
       }
       index += 1
       continue

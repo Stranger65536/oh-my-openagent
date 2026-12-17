@@ -18,11 +18,14 @@ import { registerNotepadWriteGuard } from "./notepad-write-guard"
 import { registerPlanFormatValidator } from "./plan-format-validator"
 import { registerPrometheusMdOnlyGuard } from "./prometheus-md-only"
 import { registerQuestionLabelTruncator } from "./question-label-truncator"
+import { registerReadImageResizer } from "./read-image-resizer"
 import { readRosterConfig, registerAgents } from "./register-agents"
 import { registerSearchCompatibility } from "./search-compatibility"
 import { registerSessionTools } from "./session-tools"
 import { OPENCODE_V2_NOTICE_MESSAGE } from "./startup-notice"
 import { registerTaskTools } from "./task-tools"
+import { registerTeamInjectors } from "./team-injectors"
+import { registerTodoToolPolicy } from "./todo-tool-policy"
 import { registerTeamTools } from "./team-tools"
 import { registerThinkMode } from "./think-mode"
 import { registerTodoContinuation } from "./todo-continuation"
@@ -66,6 +69,8 @@ export const opencodeV2Server = Plugin.define({
       if (cleanupEditErrorRecovery) cleanups.push(cleanupEditErrorRecovery)
       const cleanupWebFetchRedirectGuard = await registerWebFetchRedirectGuard(context, hookConfig)
       if (cleanupWebFetchRedirectGuard) cleanups.push(cleanupWebFetchRedirectGuard)
+      const cleanupReadImageResizer = await registerReadImageResizer(context, hookConfig)
+      if (cleanupReadImageResizer) cleanups.push(cleanupReadImageResizer)
       const cleanupQuestionLabelTruncator = await registerQuestionLabelTruncator(context, hookConfig)
       if (cleanupQuestionLabelTruncator) cleanups.push(cleanupQuestionLabelTruncator)
       const cleanupPrometheusGuard = await registerPrometheusMdOnlyGuard(context, hookConfig)
@@ -78,6 +83,8 @@ export const opencodeV2Server = Plugin.define({
       if (cleanupCommentChecker) cleanups.push(cleanupCommentChecker)
       const cleanupKeywordHooks = await registerKeywordHooks(context, hookConfig)
       if (cleanupKeywordHooks) cleanups.push(cleanupKeywordHooks)
+      const cleanupTeamInjectors = await registerTeamInjectors(context, hookConfig)
+      if (cleanupTeamInjectors) cleanups.push(cleanupTeamInjectors)
       const cleanupCompactionHooks = await registerCompactionHooks(context, hookConfig)
       if (cleanupCompactionHooks) cleanups.push(cleanupCompactionHooks)
       const cleanupContextInjection = await registerContextInjection(context, hookConfig)
@@ -96,6 +103,8 @@ export const opencodeV2Server = Plugin.define({
       if (cleanupGoalContinuation) cleanups.push(cleanupGoalContinuation)
       const cleanupTaskTools = await registerTaskTools(context, hookConfig)
       if (cleanupTaskTools) cleanups.push(cleanupTaskTools)
+      const cleanupTodoToolPolicy = await registerTodoToolPolicy(context, hookConfig)
+      if (cleanupTodoToolPolicy) cleanups.push(cleanupTodoToolPolicy)
       const cleanupTeamTools = await registerTeamTools(context, hookConfig)
       if (cleanupTeamTools) cleanups.push(cleanupTeamTools)
       const cleanupSessionTools = await registerSessionTools(context, hookConfig)

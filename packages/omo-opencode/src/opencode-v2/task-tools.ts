@@ -4,6 +4,7 @@ import type { OhMyOpenCodeConfig } from "../config"
 import { isTaskSystemEnabled } from "../shared/task-system-enabled"
 import { createTaskCreateTool, createTaskGetTool, createTaskList, createTaskUpdateTool } from "../tools/task"
 import { toPreviewTool } from "./preview-tool"
+import { readRosterConfig } from "./register-agents"
 
 // shortcut: stock OpenCode 2.5.1 exposes no plugin session todo API, so V2 task tools skip V1 todo sync; wire it if a public session todo API lands.
 function buildTaskTools(config: OhMyOpenCodeConfig, directory: string): Info[] {
@@ -19,12 +20,15 @@ export async function registerTaskTools(
   ctx: Pick<Plugin.Context, "location" | "tool">,
   config: OhMyOpenCodeConfig | undefined,
 ): Promise<Plugin.Cleanup | undefined> {
-  if (!config || !isTaskSystemEnabled(config) || ctx.location.workspaceID) return
-  const disabled = new Set(config.disabled_tools ?? [])
-  const tools = buildTaskTools(config, ctx.location.directory).filter((tool) => !disabled.has(tool.name))
-  if (tools.length === 0) return
+  if (!config || ctx.location.workspaceID) return undefined
+  const directory = ctx.location.directory
 
   const registration = await ctx.tool.transform((editor) => {
+    const result = readRosterConfig(directory, { substituteDisabledProviderModels: false })
+    const liveConfig = result.valid && result.config ? result.config : config
+    if (!isTaskSystemEnabled(liveConfig)) return
+    const disabled = new Set(liveConfig.disabled_tools ?? [])
+    const tools = buildTaskTools(liveConfig, directory).filter((tool) => !disabled.has(tool.name))
     for (const tool of tools) editor.add(tool)
   })
   return () => registration.dispose()
