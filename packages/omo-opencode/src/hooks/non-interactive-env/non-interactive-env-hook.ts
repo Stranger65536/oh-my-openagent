@@ -1,24 +1,12 @@
 import type { PluginInput } from "@opencode-ai/plugin"
-import { HOOK_NAME, NON_INTERACTIVE_ENV, SHELL_COMMAND_PATTERNS } from "./constants"
+import { HOOK_NAME, NON_INTERACTIVE_ENV } from "./constants"
+import { bannedCommandWarning, detectBannedCommand } from "./policy"
 import { log, buildEnvPrefix, replaceToolArgs } from "../../shared"
 import type { ShellType } from "../../shared/shell-env"
 import { openCodeShellTypeResolver } from "../../shared/opencode-shell"
 
 export * from "./constants"
 export * from "./types"
-
-const BANNED_COMMAND_PATTERNS = SHELL_COMMAND_PATTERNS.banned
-  .filter((command) => !command.includes("("))
-  .map((cmd) => new RegExp(`\\b${cmd}\\b`))
-
-function detectBannedCommand(command: string): string | undefined {
-  for (let i = 0; i < BANNED_COMMAND_PATTERNS.length; i++) {
-    if (BANNED_COMMAND_PATTERNS[i].test(command)) {
-      return SHELL_COMMAND_PATTERNS.banned[i]
-    }
-  }
-  return undefined
-}
 
 export interface NonInteractiveEnvHookDeps {
   readonly resolveShellType: () => ShellType
@@ -45,7 +33,7 @@ export function createNonInteractiveEnvHook(_ctx: PluginInput, deps: NonInteract
 
       const bannedCmd = detectBannedCommand(command)
       if (bannedCmd) {
-        output.message = `Warning: '${bannedCmd}' is an interactive command that may hang in non-interactive environments.`
+        output.message = bannedCommandWarning(bannedCmd)
       }
 
       // Only prepend env vars for git commands (editor blocking, pager, etc.)

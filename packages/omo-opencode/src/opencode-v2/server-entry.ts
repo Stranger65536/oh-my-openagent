@@ -1,15 +1,21 @@
 import * as Plugin from "@opencode/plugin/promise/plugin"
 
 import { log } from "../shared/logger"
+import { registerAgentUsageReminder } from "./agent-usage-reminder"
+import { registerBashToolGuards } from "./bash-tool-guards"
 import { registerCompactionHooks } from "./compaction-hooks"
 import { registerCommentChecker } from "./comment-checker"
 import { registerContextInjection } from "./context-injection"
+import { registerContextWindowRecovery } from "./context-window-recovery"
 import { registerEditErrorRecovery } from "./edit-error-recovery"
 import { registerGoalContinuation } from "./goal-continuation"
 import { registerGoalTools } from "./goal-tools"
 import { registerGoalUsage } from "./goal-usage"
+import { registerInteractiveBashSession } from "./interactive-bash-session"
+import { registerInteractiveBashTool } from "./interactive-bash-tool"
 import { registerJsonErrorRecovery } from "./json-error-recovery"
 import { registerKeywordHooks } from "./keyword-hooks"
+import { registerLookAtTool } from "./look-at-tool"
 import { registerMcpDefaults } from "./mcp-defaults"
 import { registerMessageHistoryValidation } from "./message-history"
 import { registerModelFallback } from "./model-fallback"
@@ -71,6 +77,8 @@ export const opencodeV2Server = Plugin.define({
       if (cleanupJsonErrorRecovery) cleanups.push(cleanupJsonErrorRecovery)
       const cleanupWriteGuard = await registerWriteExistingFileGuard(context, hookConfig)
       if (cleanupWriteGuard) cleanups.push(cleanupWriteGuard)
+      const cleanupBashToolGuards = await registerBashToolGuards(context, hookConfig)
+      if (cleanupBashToolGuards) cleanups.push(cleanupBashToolGuards)
       const cleanupEditErrorRecovery = await registerEditErrorRecovery(context, hookConfig)
       if (cleanupEditErrorRecovery) cleanups.push(cleanupEditErrorRecovery)
       const cleanupWebFetchRedirectGuard = await registerWebFetchRedirectGuard(context, hookConfig)
@@ -95,6 +103,8 @@ export const opencodeV2Server = Plugin.define({
       if (cleanupCompactionHooks) cleanups.push(cleanupCompactionHooks)
       const cleanupPreemptiveCompaction = await registerPreemptiveCompaction(context, hookConfig)
       if (cleanupPreemptiveCompaction) cleanups.push(cleanupPreemptiveCompaction)
+      const cleanupContextWindowRecovery = await registerContextWindowRecovery(context, hookConfig)
+      if (cleanupContextWindowRecovery) cleanups.push(cleanupContextWindowRecovery)
       const cleanupContextInjection = await registerContextInjection(context, hookConfig)
       if (cleanupContextInjection) cleanups.push(cleanupContextInjection)
       const cleanupSideParentContext = await registerSideParentContext(context, hookConfig)
@@ -113,6 +123,12 @@ export const opencodeV2Server = Plugin.define({
       if (cleanupGoalContinuation) cleanups.push(cleanupGoalContinuation)
       const cleanupGoalUsage = await registerGoalUsage(context, hookConfig)
       if (cleanupGoalUsage) cleanups.push(cleanupGoalUsage)
+      const cleanupAgentUsageReminder = await registerAgentUsageReminder(context, hookConfig)
+      if (cleanupAgentUsageReminder) cleanups.push(cleanupAgentUsageReminder)
+      const cleanupInteractiveBashTool = await registerInteractiveBashTool(context, hookConfig)
+      if (cleanupInteractiveBashTool) cleanups.push(cleanupInteractiveBashTool)
+      const cleanupInteractiveBashSession = await registerInteractiveBashSession(context, hookConfig)
+      if (cleanupInteractiveBashSession) cleanups.push(cleanupInteractiveBashSession)
       const cleanupTaskTools = await registerTaskTools(context, hookConfig)
       if (cleanupTaskTools) cleanups.push(cleanupTaskTools)
       const cleanupTodoToolPolicy = await registerTodoToolPolicy(context, hookConfig)
@@ -121,6 +137,8 @@ export const opencodeV2Server = Plugin.define({
       if (cleanupTeamTools) cleanups.push(cleanupTeamTools)
       const cleanupSessionTools = await registerSessionTools(context, hookConfig)
       if (cleanupSessionTools) cleanups.push(cleanupSessionTools)
+      const cleanupLookAt = await registerLookAtTool(context, hookConfig)
+      if (cleanupLookAt) cleanups.push(cleanupLookAt)
       const cleanupTodoContinuation = await registerTodoContinuation(context, hookConfig)
       if (cleanupTodoContinuation) cleanups.push(cleanupTodoContinuation)
       log(

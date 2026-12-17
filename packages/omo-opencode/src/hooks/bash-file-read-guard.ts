@@ -2,7 +2,7 @@ import type { Hooks } from "@opencode-ai/plugin"
 
 import { log } from "../shared"
 
-const WARNING_MESSAGE =
+export const WARNING_MESSAGE =
   "Prefer the Read tool over `cat`/`head`/`tail` for reading file contents. The Read tool provides line numbers and hash anchors for precise editing."
 
 const FILE_READ_PATTERNS = [
@@ -11,7 +11,7 @@ const FILE_READ_PATTERNS = [
   /^\s*tail\s+(-n\s+\d+\s+)?(?!-)[^\s|&;]+\s*$/,
 ]
 
-function isSimpleFileReadCommand(command: string): boolean {
+export function isSimpleFileReadCommand(command: string): boolean {
   return FILE_READ_PATTERNS.some((pattern) => pattern.test(command))
 }
 

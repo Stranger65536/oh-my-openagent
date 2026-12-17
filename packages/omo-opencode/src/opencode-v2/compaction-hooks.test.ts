@@ -4,8 +4,10 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { Agent, Model, type Plugin } from "@opencode/plugin"
 import type { SessionCompaction, SessionIdle, SessionPrompt } from "@opencode/plugin/promise/session"
+import { COMPACTION_CONTEXT_PROMPT } from "../hooks/compaction-context-injector/compaction-context-prompt"
 import { _flushForTesting, _resetLoggerForTesting, _setLoggerForTesting } from "../shared/logger"
 import { createMcpTestHost } from "./mcp-test-host"
+import { registerCompactionHooks } from "./compaction-hooks"
 import { opencodeV2Server } from "./server-entry"
 import { createSessionHookTestHost } from "./session-hook-test-host"
 import { createToolHookTestHost } from "./tool-hook-test-host"
@@ -31,9 +33,17 @@ type FixtureOptions = {
   contextError?: Error
   getError?: Error
   synthetic?: (input: SyntheticInput) => SyntheticResult | Promise<SyntheticResult>
+  switchAgentError?: Error
+  switchModelError?: Error
+  getGate?: Promise<void>
 }
 
-function fixture(config: unknown = {}, experimentalV2 = true, events: FixtureEvent[] = [], options: FixtureOptions = {}) {
+function fixture(
+  config: unknown = {},
+  experimentalV2 = true,
+  events: FixtureEvent[] = [],
+  options: FixtureOptions = {},
+) {
   const directory = mkdtempSync(join(tmpdir(), "omo-v2-compaction-"))
   mkdirSync(join(directory, ".omo"))
   writeFileSync(join(directory, ".omo", "omo.json"), JSON.stringify({ "[opencode]": config }))
@@ -41,7 +51,10 @@ function fixture(config: unknown = {}, experimentalV2 = true, events: FixtureEve
 
   const contextCalls: string[] = []
   const getCalls: string[] = []
+  const getStarted = Promise.withResolvers<void>()
   const syntheticCalls: SyntheticInput[] = []
+  const switchAgentCalls: Array<{ sessionID: string; agent: string }> = []
+  const switchModelCalls: Array<{ sessionID: string; model: { id: string; providerID: string; variant?: string } }> = []
   const hooks = createSessionHookTestHost(async ({ sessionID }) => {
     contextCalls.push(sessionID)
     if (options.contextError) throw options.contextError
@@ -63,38 +76,73 @@ function fixture(config: unknown = {}, experimentalV2 = true, events: FixtureEve
       ...hooks.session,
       async get({ sessionID }: { sessionID: string }) {
         getCalls.push(sessionID)
+        if (options.getGate && getCalls.length === 1) {
+          getStarted.resolve()
+          await options.getGate
+        }
         if (options.getError) throw options.getError
         const value = typeof options.sessionInfo === "function" ? options.sessionInfo(sessionID) : options.sessionInfo
-        return (value ?? { id: sessionID }) as SessionInfo
+        return (value ?? {
+          id: sessionID,
+          agent: "build",
+          model: { providerID: "openai", id: "gpt-5.4" },
+        }) as SessionInfo
       },
       async synthetic(input: SyntheticInput) {
         syntheticCalls.push(input)
         if (options.synthetic) return options.synthetic(input)
         throw new Error("Unexpected plugin synthetic admission")
       },
-      prompt() { throw new Error("Unexpected plugin prompt admission") },
-      compact() { throw new Error("Unexpected plugin compaction admission") },
+      async switchAgent(input: { sessionID: string; agent: string }) {
+        switchAgentCalls.push(input)
+        if (options.switchAgentError) throw options.switchAgentError
+      },
+      async switchModel(input: { sessionID: string; model: { id: string; providerID: string; variant?: string } }) {
+        switchModelCalls.push(input)
+        if (options.switchModelError) throw options.switchModelError
+      },
+      prompt() {
+        throw new Error("Unexpected plugin prompt admission")
+      },
+      compact() {
+        throw new Error("Unexpected plugin compaction admission")
+      },
     },
     tool: createToolHookTestHost().tool,
     mcp: createMcpTestHost().mcp,
-    agent: { async transform() { return { async dispose() {} } } },
+    agent: {
+      async transform() {
+        return { async dispose() {} }
+      },
+    },
     model: {
-      async list() { return { data: [] } },
-      async default() { return { data: undefined } },
+      async list() {
+        return { data: [] }
+      },
+      async default() {
+        return { data: undefined }
+      },
     },
     event: {
       async *subscribe({ types, signal }: { types: string[]; signal: AbortSignal }) {
         if (!types.includes("session.compaction.ended")) return
-        signal.addEventListener("abort", () => {
-          stopped = true
-          start.resolve()
-          aborted.resolve()
-          waiting?.()
-          waiting = undefined
-        }, { once: true })
+        signal.addEventListener(
+          "abort",
+          () => {
+            stopped = true
+            start.resolve()
+            aborted.resolve()
+            waiting?.()
+            waiting = undefined
+          },
+          { once: true },
+        )
         if (options.live) {
           while (!signal.aborted) {
-            if (queue.length === 0) await new Promise<void>((resolve) => { waiting = resolve })
+            if (queue.length === 0)
+              await new Promise<void>((resolve) => {
+                waiting = resolve
+              })
             if (signal.aborted) return
             const event = queue.shift()
             if (!event) return
@@ -125,8 +173,11 @@ function fixture(config: unknown = {}, experimentalV2 = true, events: FixtureEve
     context,
     hooks,
     syntheticCalls,
+    switchAgentCalls,
+    switchModelCalls,
     contextCalls,
     getCalls,
+    getStarted: getStarted.promise,
     stopped: () => stopped,
     emit(event: FixtureEvent) {
       if (!options.live) throw new Error("emit requires a live fixture")
@@ -150,7 +201,8 @@ function fixture(config: unknown = {}, experimentalV2 = true, events: FixtureEve
         await afterEvents?.()
         _flushForTesting()
         if (!existsSync(logFile)) return []
-        return readFileSync(logFile, "utf8").split("\n")
+        return readFileSync(logFile, "utf8")
+          .split("\n")
           .filter((line) => line.includes(observation))
           .map((line) => JSON.parse(line.split(observation)[1]))
       } finally {
@@ -169,34 +221,61 @@ function draft(): SessionCompaction {
     system: [{ type: "text", text: "Stock instructions" }],
     messages: [
       { role: "user", content: [{ type: "text", text: "Human text\nunchanged" }] },
-      { role: "assistant", content: [{ type: "compaction", provider: "openai", id: "cmp_fixture", encrypted: "opaque-fixture" }] },
+      {
+        role: "assistant",
+        content: [{ type: "compaction", provider: "openai", id: "cmp_fixture", encrypted: "opaque-fixture" }],
+      },
     ],
     tools: {},
     options: { maxTokens: 100 },
   }
 }
 
-test("adds one compaction-only system directive and preserves the original draft payload", async () => {
-  const { context, hooks } = fixture()
+test("injects the full V1 compaction context prompt once and keeps the draft payload intact", async () => {
+  const { context, hooks, switchAgentCalls, switchModelCalls } = fixture()
   const dispose = await opencodeV2Server.setup(context)
   try {
     const compaction = draft()
     const expected = structuredClone(compaction)
     await hooks.dispatch("compaction", compaction)
     await hooks.dispatch("compaction", compaction)
-    expect(compaction.system.filter(({ text }) => text.startsWith(marker))).toHaveLength(1)
+    const parts = compaction.system.filter(({ text }) => text.startsWith(marker))
+    expect(parts).toHaveLength(1)
+    const guidance = parts[0]?.text ?? ""
+    expect(guidance).toBe(COMPACTION_CONTEXT_PROMPT)
     expect(compaction.system[0]).toEqual(expected.system[0])
     expect(compaction.messages).toEqual(expected.messages)
     expect(compaction.options).toEqual(expected.options)
     expect(compaction.result).toBeUndefined()
+    expect(switchAgentCalls).toEqual([])
+    expect(switchModelCalls).toEqual([])
 
     const primary = draft()
+    const expectedPrimary = structuredClone(primary)
     await hooks.dispatch("context", primary)
-    expect(primary).toEqual(expected)
+    expect(primary).toEqual(expectedPrimary)
 
     const resolved = { ...draft(), result: { summary: "Earlier plugin's result" } }
+    const expectedResolved = structuredClone(resolved)
     await hooks.dispatch("compaction", resolved)
-    expect(resolved).toEqual({ ...expected, result: { summary: "Earlier plugin's result" } })
+    expect(resolved).toEqual(expectedResolved)
+  } finally {
+    await dispose?.()
+  }
+})
+
+test.each([
+  ["marker-prefixed guidance", `${marker}\nExisting plugin guidance`],
+  ["the full V1 prompt", COMPACTION_CONTEXT_PROMPT],
+])("does not add duplicate guidance when the compaction already has %s", async (_name, text) => {
+  const { context, hooks } = fixture()
+  const dispose = await opencodeV2Server.setup(context)
+  try {
+    const compaction = draft()
+    compaction.system.push({ type: "text", text })
+    const expected = structuredClone(compaction)
+    await hooks.dispatch("compaction", compaction)
+    expect(compaction).toEqual(expected)
   } finally {
     await dispose?.()
   }
@@ -207,7 +286,7 @@ test.each([
   ["invalid config", { disabled_hooks: "invalid" }, true],
   ["hook disabled", { disabled_hooks: ["compaction-context-injector"] }, true],
 ] as const)("preserves the draft with %s", async (_name, config, experimentalV2) => {
-  const { context, hooks, syntheticCalls } = fixture(config, experimentalV2)
+  const { context, hooks, syntheticCalls, switchAgentCalls, switchModelCalls } = fixture(config, experimentalV2)
   const dispose = await opencodeV2Server.setup(context)
   try {
     const compaction = draft()
@@ -215,6 +294,8 @@ test.each([
     expect(compaction).toEqual(draft())
     await hooks.dispatch("experimental.idle", { sessionID: sessionA, background: [] })
     expect(syntheticCalls).toEqual([])
+    expect(switchAgentCalls).toEqual([])
+    expect(switchModelCalls).toEqual([])
   } finally {
     await dispose?.()
   }
@@ -225,7 +306,10 @@ test("attributes compaction outcomes and following steps to the originating sess
     { type: "session.compaction.started", data: { sessionID: sessionA, reason: "auto" } },
     { type: "session.compaction.started", data: { sessionID: sessionB, reason: "manual" } },
     { type: "session.compaction.ended", data: { sessionID: sessionA, reason: "auto", text: "omit summary text" } },
-    { type: "session.compaction.failed", data: { sessionID: sessionB, reason: "manual", error: { type: "compaction.failed", message: "omit details" } } },
+    {
+      type: "session.compaction.failed",
+      data: { sessionID: sessionB, reason: "manual", error: { type: "compaction.failed", message: "omit details" } },
+    },
     { type: "session.step.started", data: { sessionID: sessionB } },
     { type: "session.step.started", data: { sessionID: sessionA } },
     { type: "session.execution.succeeded", data: { sessionID: sessionA } },
@@ -247,12 +331,56 @@ test("attributes compaction outcomes and following steps to the originating sess
   const dispose = await opencodeV2Server.setup(context)
   try {
     expect(await observations()).toEqual([
-      { sessionID: sessionB, startEventID: "evt_1", reason: "manual", outcome: "failed", continuationSteps: 0, boundary: "session.compaction.failed", errorType: "compaction.failed" },
-      { sessionID: sessionA, startEventID: "evt_0", reason: "auto", outcome: "completed", continuationSteps: 1, boundary: "session.execution.succeeded" },
-      { sessionID: sessionB, startEventID: "evt_7", reason: "auto", outcome: "completed", continuationSteps: 0, boundary: "session.inbox.delivered" },
-      { sessionID: sessionA, startEventID: "evt_12", reason: "manual", outcome: "interrupted", continuationSteps: 0, boundary: "session.execution.interrupted" },
-      { sessionID: sessionA, startEventID: "evt_16", reason: "manual", outcome: "completed", continuationSteps: 0, boundary: "session.compaction.ended" },
-      { sessionID: sessionB, startEventID: "evt_18", reason: "manual", outcome: "interrupted", continuationSteps: 0, boundary: "session.compaction.failed", errorType: "aborted" },
+      {
+        sessionID: sessionB,
+        startEventID: "evt_1",
+        reason: "manual",
+        outcome: "failed",
+        continuationSteps: 0,
+        boundary: "session.compaction.failed",
+        errorType: "compaction.failed",
+      },
+      {
+        sessionID: sessionA,
+        startEventID: "evt_0",
+        reason: "auto",
+        outcome: "completed",
+        continuationSteps: 1,
+        boundary: "session.execution.succeeded",
+      },
+      {
+        sessionID: sessionB,
+        startEventID: "evt_7",
+        reason: "auto",
+        outcome: "completed",
+        continuationSteps: 0,
+        boundary: "session.inbox.delivered",
+      },
+      {
+        sessionID: sessionA,
+        startEventID: "evt_12",
+        reason: "manual",
+        outcome: "interrupted",
+        continuationSteps: 0,
+        boundary: "session.execution.interrupted",
+      },
+      {
+        sessionID: sessionA,
+        startEventID: "evt_16",
+        reason: "manual",
+        outcome: "completed",
+        continuationSteps: 0,
+        boundary: "session.compaction.ended",
+      },
+      {
+        sessionID: sessionB,
+        startEventID: "evt_18",
+        reason: "manual",
+        outcome: "interrupted",
+        continuationSteps: 0,
+        boundary: "session.compaction.failed",
+        errorType: "aborted",
+      },
     ])
   } finally {
     await dispose?.()
@@ -341,6 +469,7 @@ test("preserves the latest completed native todo list in compaction guidance", a
     const parts = compaction.system.filter(({ text }) => text.startsWith(marker))
     expect(parts).toHaveLength(1)
     const guidance = parts.map(({ text }) => text).join("\n")
+    expect(guidance.startsWith(COMPACTION_CONTEXT_PROMPT)).toBe(true)
     expect(guidance).toContain("- [in_progress] (priority: high) Active todo")
     expect(guidance).toContain("- [completed] Done todo")
     expect(guidance).toContain("- [cancelled] Cancelled todo")
@@ -488,32 +617,41 @@ const continuationGuards: Array<[string, FixtureEvent[]]> = [
   ["a host continuation step", [{ type: "session.step.started", data: { sessionID: sessionA } }]],
   [
     "queued user input",
-    [{
-      type: "session.inbox.enqueued",
-      data: {
-        sessionID: sessionA,
-        inboxID: "inbox_1",
-        item: { type: "user", payload: { text: "follow-up" }, delivery: "steer" },
+    [
+      {
+        type: "session.inbox.enqueued",
+        data: {
+          sessionID: sessionA,
+          inboxID: "inbox_1",
+          item: { type: "user", payload: { text: "follow-up" }, delivery: "steer" },
+        },
       },
-    }],
+    ],
   ],
   ["delivered input", [{ type: "session.inbox.delivered", data: { sessionID: sessionA, inboxID: "inbox_1" } }]],
   ["an interruption", [{ type: "session.execution.interrupted", data: { sessionID: sessionA, reason: "user" } }]],
   [
     "an execution failure",
-    [{
-      type: "session.execution.failed",
-      data: { sessionID: sessionA, error: { type: "compaction.failed", message: "fixture failure" } },
-    }],
+    [
+      {
+        type: "session.execution.failed",
+        data: { sessionID: sessionA, error: { type: "compaction.failed", message: "fixture failure" } },
+      },
+    ],
   ],
   ["session deletion", [{ type: "session.deleted", data: { sessionID: sessionA } }]],
-  ["a new manual compaction", [{ type: "session.compaction.started", data: { sessionID: sessionA, reason: "manual" } }]],
+  [
+    "a new manual compaction",
+    [{ type: "session.compaction.started", data: { sessionID: sessionA, reason: "manual" } }],
+  ],
   [
     "a compaction failure",
-    [{
-      type: "session.compaction.failed",
-      data: { sessionID: sessionA, reason: "auto", error: { type: "aborted" } },
-    }],
+    [
+      {
+        type: "session.compaction.failed",
+        data: { sessionID: sessionA, reason: "auto", error: { type: "aborted" } },
+      },
+    ],
   ],
 ]
 
@@ -592,7 +730,9 @@ test("ignores descendant-owned background work when consuming the idle permit", 
 test("does not retry after a rejected synthetic admission", async () => {
   const { context, hooks, emit, syntheticCalls } = fixture({}, true, [], {
     live: true,
-    synthetic: () => { throw new Error("fixture synthetic rejection") },
+    synthetic: () => {
+      throw new Error("fixture synthetic rejection")
+    },
   })
   const dispose = await opencodeV2Server.setup(context)
   try {
@@ -616,4 +756,255 @@ test("disposes continuation hooks and clears pending permits", async () => {
   expect(stopped()).toBe(true)
   await hooks.dispatch("experimental.idle", { sessionID: sessionA, background: [] })
   expect(syntheticCalls).toEqual([])
+})
+
+test("restores a lost session selection after compaction without adding a continuation prompt", async () => {
+  const { context, hooks, emit, syntheticCalls, switchAgentCalls, switchModelCalls } = fixture({}, true, [], {
+    live: true,
+    sessionInfo: { id: sessionA },
+  })
+  const dispose = await opencodeV2Server.setup(context)
+  try {
+    await hooks.dispatch("compaction", draft())
+    await emit({ type: "session.compaction.started", data: { sessionID: sessionA, reason: "auto" } })
+    await emit({ type: "session.compaction.ended", data: { sessionID: sessionA, reason: "auto" } })
+    expect(switchAgentCalls).toEqual([{ sessionID: sessionA, agent: "build" }])
+    expect(switchModelCalls).toEqual([{ sessionID: sessionA, model: { providerID: "openai", id: "gpt-5.4" } }])
+    await hooks.dispatch("experimental.idle", { sessionID: sessionA, background: [] })
+    expect(syntheticCalls).toHaveLength(1)
+  } finally {
+    await dispose?.()
+  }
+})
+
+test("arms the idle continuation before a slow selection restore completes", async () => {
+  const gate = Promise.withResolvers<void>()
+  const { context, hooks, emit, getStarted, syntheticCalls, switchAgentCalls, switchModelCalls } = fixture(
+    {},
+    true,
+    [],
+    {
+      live: true,
+      sessionInfo: { id: sessionA },
+      getGate: gate.promise,
+    },
+  )
+  const dispose = await registerCompactionHooks(context, {})
+  try {
+    await hooks.dispatch("compaction", draft())
+    await emit({ type: "session.compaction.started", data: { sessionID: sessionA, reason: "auto" } })
+    const ended = emit({ type: "session.compaction.ended", data: { sessionID: sessionA, reason: "auto" } })
+    await getStarted
+    await hooks.dispatch("experimental.idle", { sessionID: sessionA, background: [] })
+    expect(syntheticCalls).toHaveLength(1)
+    gate.resolve()
+    await ended
+    expect(switchAgentCalls).toEqual([{ sessionID: sessionA, agent: "build" }])
+    expect(switchModelCalls).toEqual([{ sessionID: sessionA, model: { providerID: "openai", id: "gpt-5.4" } }])
+  } finally {
+    gate.resolve()
+    await dispose?.()
+  }
+})
+
+test("consumes the pending continuation on a prompt arriving during a slow selection restore", async () => {
+  const gate = Promise.withResolvers<void>()
+  const { context, hooks, emit, getStarted, syntheticCalls } = fixture({}, true, [], {
+    live: true,
+    sessionInfo: { id: sessionA },
+    getGate: gate.promise,
+  })
+  const dispose = await registerCompactionHooks(context, {})
+  try {
+    await hooks.dispatch("compaction", draft())
+    await emit({ type: "session.compaction.started", data: { sessionID: sessionA, reason: "auto" } })
+    const ended = emit({ type: "session.compaction.ended", data: { sessionID: sessionA, reason: "auto" } })
+    await getStarted
+    await dispatchPrompt(hooks, "Take over this turn")
+    gate.resolve()
+    await ended
+    await hooks.dispatch("experimental.idle", { sessionID: sessionA, background: [] })
+    expect(syntheticCalls).toEqual([])
+  } finally {
+    gate.resolve()
+    await dispose?.()
+  }
+})
+
+test("keeps host-preserved compaction selection without session switches", async () => {
+  const { context, hooks, emit, switchAgentCalls, switchModelCalls } = fixture({}, true, [], { live: true })
+  const dispose = await opencodeV2Server.setup(context)
+  try {
+    await hooks.dispatch("compaction", draft())
+    await emit({ type: "session.compaction.started", data: { sessionID: sessionA, reason: "manual" } })
+    await emit({ type: "session.compaction.ended", data: { sessionID: sessionA, reason: "manual" } })
+    expect(switchAgentCalls).toEqual([])
+    expect(switchModelCalls).toEqual([])
+  } finally {
+    await dispose?.()
+  }
+})
+
+test("does not checkpoint the compaction agent", async () => {
+  const { context, hooks, emit, switchAgentCalls, switchModelCalls } = fixture({}, true, [], {
+    live: true,
+    sessionInfo: { id: sessionA },
+  })
+  const dispose = await opencodeV2Server.setup(context)
+  try {
+    await hooks.dispatch("compaction", { ...draft(), agent: Agent.ID.make("compaction") })
+    await emit({ type: "session.compaction.started", data: { sessionID: sessionA, reason: "auto" } })
+    await emit({ type: "session.compaction.ended", data: { sessionID: sessionA, reason: "auto" } })
+    expect(switchAgentCalls).toEqual([])
+    expect(switchModelCalls).toEqual([])
+  } finally {
+    await dispose?.()
+  }
+})
+
+test.each([
+  [
+    "the compaction agent owns the session",
+    { id: sessionA, agent: "compaction", model: { providerID: "openai", id: "gpt-5.4" } },
+    true,
+    false,
+  ],
+  ["the session model is missing", { id: sessionA, agent: "build" }, false, true],
+] as const)(
+  "restores only the missing selection part when %s",
+  async (_name, sessionInfo, expectAgent, expectModel) => {
+    const { context, hooks, emit, switchAgentCalls, switchModelCalls } = fixture({}, true, [], {
+      live: true,
+      sessionInfo,
+    })
+    const dispose = await opencodeV2Server.setup(context)
+    try {
+      await hooks.dispatch("compaction", draft())
+      await emit({ type: "session.compaction.started", data: { sessionID: sessionA, reason: "manual" } })
+      await emit({ type: "session.compaction.ended", data: { sessionID: sessionA, reason: "manual" } })
+      expect(switchAgentCalls).toHaveLength(expectAgent ? 1 : 0)
+      expect(switchModelCalls).toHaveLength(expectModel ? 1 : 0)
+    } finally {
+      await dispose?.()
+    }
+  },
+)
+
+test("does not overwrite a different valid session selection after compaction", async () => {
+  const { context, hooks, emit, switchAgentCalls, switchModelCalls } = fixture({}, true, [], {
+    live: true,
+    sessionInfo: { id: sessionA, agent: "plan", model: { providerID: "openai", id: "gpt-4o" } },
+  })
+  const dispose = await opencodeV2Server.setup(context)
+  try {
+    await hooks.dispatch("compaction", draft())
+    await emit({ type: "session.compaction.started", data: { sessionID: sessionA, reason: "manual" } })
+    await emit({ type: "session.compaction.ended", data: { sessionID: sessionA, reason: "manual" } })
+    expect(switchAgentCalls).toEqual([])
+    expect(switchModelCalls).toEqual([])
+  } finally {
+    await dispose?.()
+  }
+})
+
+test("clears the checkpoint after failed compaction and session deletion", async () => {
+  for (const cleanup of ["failed", "deleted"] as const) {
+    const { context, hooks, emit, switchAgentCalls, switchModelCalls } = fixture({}, true, [], {
+      live: true,
+      sessionInfo: { id: sessionA },
+    })
+    const dispose = await opencodeV2Server.setup(context)
+    try {
+      await hooks.dispatch("compaction", draft())
+      if (cleanup === "failed") {
+        await emit({ type: "session.compaction.started", data: { sessionID: sessionA, reason: "auto" } })
+        await emit({
+          type: "session.compaction.failed",
+          data: { sessionID: sessionA, reason: "auto", error: { type: "aborted" } },
+        })
+      } else {
+        await emit({ type: "session.deleted", data: { sessionID: sessionA } })
+      }
+      await emit({ type: "session.compaction.ended", data: { sessionID: sessionA, reason: "auto" } })
+      expect(switchAgentCalls).toEqual([])
+      expect(switchModelCalls).toEqual([])
+    } finally {
+      await dispose?.()
+    }
+  }
+})
+
+test("rolls back hook registrations on setup failure and aggregates cleanup errors idempotently", async () => {
+  const disposed: string[] = []
+  const makeContext = (options: { failAt?: string; failDispose?: string[] }) =>
+    ({
+      location: { directory: tmpdir(), workspaceID: undefined },
+      session: {
+        async get() {
+          return { id: sessionA }
+        },
+        async switchAgent() {},
+        async switchModel() {},
+        async context() {
+          return []
+        },
+        async synthetic() {
+          throw new Error("Unexpected plugin synthetic admission")
+        },
+        async hook(name: string) {
+          if (name === options.failAt) throw new Error(`fixture ${name} hook failed`)
+          return {
+            async dispose() {
+              disposed.push(name)
+              if (options.failDispose?.includes(name)) throw new Error(`fixture ${name} dispose failed`)
+            },
+          }
+        },
+      },
+      event: {
+        async *subscribe({ signal }: { signal: AbortSignal }) {
+          await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }))
+        },
+      },
+    }) as unknown as Plugin.Context
+
+  await expect(registerCompactionHooks(makeContext({ failAt: "prompt" }), {})).rejects.toThrow(
+    "fixture prompt hook failed",
+  )
+  expect(disposed).toEqual(["compaction"])
+
+  disposed.length = 0
+  const cleanup = await registerCompactionHooks(makeContext({ failDispose: ["compaction", "experimental.idle"] }), {})
+  if (!cleanup) throw new Error("Expected compaction cleanup")
+  const cleanupError = await Promise.resolve(cleanup()).then(
+    () => undefined,
+    (error: unknown) => error,
+  )
+  expect(cleanupError).toBeInstanceOf(AggregateError)
+  expect((cleanupError as AggregateError).errors.map((error: Error) => error.message)).toEqual([
+    "fixture compaction dispose failed",
+    "fixture experimental.idle dispose failed",
+  ])
+  await cleanup()
+})
+
+test("attempts both selection restores and keeps continuation behavior when switches fail", async () => {
+  const { context, hooks, emit, syntheticCalls, switchAgentCalls, switchModelCalls } = fixture({}, true, [], {
+    live: true,
+    sessionInfo: { id: sessionA },
+    switchAgentError: new Error("fixture agent switch failed"),
+    switchModelError: new Error("fixture model switch failed"),
+  })
+  const dispose = await opencodeV2Server.setup(context)
+  try {
+    await hooks.dispatch("compaction", draft())
+    await emit({ type: "session.compaction.started", data: { sessionID: sessionA, reason: "auto" } })
+    await emit({ type: "session.compaction.ended", data: { sessionID: sessionA, reason: "auto" } })
+    expect(switchAgentCalls).toHaveLength(1)
+    expect(switchModelCalls).toHaveLength(1)
+    await hooks.dispatch("experimental.idle", { sessionID: sessionA, background: [] })
+    expect(syntheticCalls).toHaveLength(1)
+  } finally {
+    await dispose?.()
+  }
 })
