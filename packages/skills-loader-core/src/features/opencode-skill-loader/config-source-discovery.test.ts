@@ -100,6 +100,26 @@ describe("config source discovery", () => {
     }
   })
 
+  it("skips missing explicit sources with diagnostics while loading remaining sources", async () => {
+    // given
+    const configDir = join(TEST_DIR, "config")
+    writeSkill(join(configDir, "good", "good-skill"), "good-skill", "Loaded despite missing sibling source")
+    const missingPath = join(configDir, "missing-source")
+    const diagnostics: { category: string; path: string; message: string }[] = []
+
+    // when
+    const skills = await discoverConfigSourceSkills({
+      config: SkillsConfigSchema.parse({ sources: [missingPath, "./good"] }),
+      configDir,
+      onDiagnostic: (diagnostic) => diagnostics.push(diagnostic),
+    })
+
+    // then
+    expect(skills.some((skill) => skill.name === "good-skill")).toBe(true)
+    expect(diagnostics.some((diagnostic) => diagnostic.path === missingPath)).toBe(true)
+    expect(diagnostics.find((diagnostic) => diagnostic.path === missingPath)?.message).toContain("ENOENT")
+  })
+
   it("normalizes windows separators before glob matching", () => {
     // given
     const windowsPath = "keep\\nested\\SKILL.md"

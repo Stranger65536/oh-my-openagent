@@ -14,6 +14,7 @@ import { registerContextWindowRecovery } from "./context-window-recovery"
 import { registerContextWindowPruning } from "./context-window-pruning"
 import { registerEditErrorRecovery } from "./edit-error-recovery"
 import { registerFsyncSkipWarning } from "./fsync-skip-warning"
+import { registerGoalCommand } from "./goal-command"
 import { registerGoalContinuation } from "./goal-continuation"
 import { registerGoalTools } from "./goal-tools"
 import { registerGoalUsage } from "./goal-usage"
@@ -31,6 +32,7 @@ import { registerModelSelection } from "./model-selection"
 import { registerMonitorTools } from "./monitor-tools"
 import { registerNativeTodoSnapshots } from "./native-todo-snapshots"
 import { registerNotepadWriteGuard } from "./notepad-write-guard"
+import { registerOpenClaw } from "./openclaw"
 import { registerPlanFormatValidator } from "./plan-format-validator"
 import { registerPreemptiveCompaction } from "./preemptive-compaction"
 import { registerPrometheusMdOnlyGuard } from "./prometheus-md-only"
@@ -134,14 +136,11 @@ export const opencodeV2Server = Plugin.define({
       if (cleanupMonitorTools) cleanups.push(cleanupMonitorTools)
       const cleanupMcp = await registerMcpDefaults(context, hookConfig)
       if (cleanupMcp) cleanups.push(cleanupMcp)
-      const cleanupGoalTools = await registerGoalTools(context, hookConfig)
-      if (cleanupGoalTools) cleanups.push(cleanupGoalTools)
-      const cleanupGoalContinuation = await registerGoalContinuation(context, hookConfig)
-      if (cleanupGoalContinuation) cleanups.push(cleanupGoalContinuation)
-      const cleanupGoalUsage = await registerGoalUsage(context, hookConfig)
-      if (cleanupGoalUsage) cleanups.push(cleanupGoalUsage)
-      const cleanupAgentUsageReminder = await registerAgentUsageReminder(context, hookConfig)
-      if (cleanupAgentUsageReminder) cleanups.push(cleanupAgentUsageReminder)
+      pushCleanup(cleanups, await registerGoalTools(context, hookConfig))
+      pushCleanup(cleanups, await registerGoalContinuation(context, hookConfig))
+      pushCleanup(cleanups, await registerGoalUsage(context, hookConfig))
+      pushCleanup(cleanups, await registerGoalCommand(context, hookConfig))
+      pushCleanup(cleanups, await registerAgentUsageReminder(context, hookConfig))
       const cleanupTaskReminder = await registerTaskReminder(context, hookConfig)
       if (cleanupTaskReminder) cleanups.push(cleanupTaskReminder)
       const cleanupCategorySkillReminder = await registerCategorySkillReminder(context, hookConfig)
@@ -161,6 +160,7 @@ export const opencodeV2Server = Plugin.define({
       if (cleanupSessionTools) cleanups.push(cleanupSessionTools)
       const cleanupSessionNotification = await registerSessionNotification(context, hookConfig)
       if (cleanupSessionNotification) cleanups.push(cleanupSessionNotification)
+      pushCleanup(cleanups, await registerOpenClaw(context, hookConfig))
       const cleanupLookAt = await registerLookAtTool(context, hookConfig)
       if (cleanupLookAt) cleanups.push(cleanupLookAt)
       const continuationStopState = createContinuationStopState()

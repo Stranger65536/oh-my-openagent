@@ -55,7 +55,8 @@ export function scanFileBackedSkillSources(directory: string, config: OhMyOpenCo
   try {
     const normalized = normalizeSkillsConfig(config.skills)
     const sourceProvenance = getSkillSourceProvenance(config.skills)
-    const projectRoot = detectWorktreePath(directory) ?? directory
+    const worktreeRoot = detectWorktreePath(directory)
+    const projectRoot = worktreeRoot ?? directory
     const projectBase: SkillProvenance = sourceProvenance ?? {
       kind: "project-auto",
       selectedRoot: directory,
@@ -130,7 +131,7 @@ export function scanFileBackedSkillSources(directory: string, config: OhMyOpenCo
       scanSkillDirectory({ skillsDir, scope: "opencode", scanFile })
     }
     if (includeClaudeSkills) {
-      for (const projectSkillDir of findProjectClaudeSkillDirs(directory, projectRoot)) {
+      for (const projectSkillDir of findProjectClaudeSkillDirs(directory, worktreeRoot)) {
         scanSkillDirectory({
           skillsDir: projectSkillDir,
           scope: "project",
@@ -139,7 +140,7 @@ export function scanFileBackedSkillSources(directory: string, config: OhMyOpenCo
         })
       }
     }
-    for (const projectSkillDir of findProjectAgentsSkillDirs(directory, projectRoot)) {
+    for (const projectSkillDir of findProjectAgentsSkillDirs(directory, worktreeRoot)) {
       scanSkillDirectory({
         skillsDir: projectSkillDir,
         scope: "project",
@@ -147,7 +148,7 @@ export function scanFileBackedSkillSources(directory: string, config: OhMyOpenCo
         scanFile,
       })
     }
-    for (const projectSkillDir of findProjectOpencodeSkillDirs(directory, projectRoot)) {
+    for (const projectSkillDir of findProjectOpencodeSkillDirs(directory, worktreeRoot)) {
       scanSkillDirectory({
         skillsDir: projectSkillDir,
         scope: "opencode-project",

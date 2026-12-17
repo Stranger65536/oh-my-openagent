@@ -1,14 +1,16 @@
+import { clearPluginComponentsCache } from "@oh-my-opencode/claude-code-compat-core/claude-code-plugin-loader"
 import type { Plugin } from "@opencode/plugin"
 import type { OhMyOpenCodeConfig } from "../config"
-import { clearClaudeHooksConfigCache } from "../hooks/claude-code-hooks/config"
+import { clearClaudeHooksConfigCache, setPluginHooksConfigs } from "../hooks/claude-code-hooks/config"
 import { clearPluginExtendedConfigCache } from "../hooks/claude-code-hooks/config-loader"
 import { clearAllStopHookActive, clearStopHookActive } from "../hooks/claude-code-hooks/stop"
 import { log } from "../shared/logger"
-import { shouldRegisterClaudeCodeHooks } from "./claude-code-hooks-config"
+import { loadClaudePluginHooksConfigs, shouldRegisterClaudeCodeHooks } from "./claude-code-hooks-config"
 import { handleClaudePrompt, injectClaudeHookContext } from "./claude-code-hooks-prompt"
 import { handleClaudeCompaction, handleClaudeIdle, type ClaudeStopTracking } from "./claude-code-hooks-session"
 import { createClaudeToolInputCache, handleClaudeToolAfter, handleClaudeToolBefore } from "./claude-code-hooks-tools"
 import { rememberBounded } from "./continuation-guards"
+import { readRosterConfig } from "./register-agents"
 
 const MAX_TRACKED_SESSIONS = 256
 
@@ -29,9 +31,16 @@ export async function registerClaudeCodeHooks(
   let active = true
   let disposed = false
   let watching: Promise<void> | undefined
+  let currentConfig = config
 
   const matchesLocation = (location: { directory: string; workspaceID?: string } | undefined) =>
     !location || (location.directory === directory && location.workspaceID === workspaceID)
+
+  async function applyPluginHooks(): Promise<void> {
+    const result = await loadClaudePluginHooksConfigs(currentConfig)
+    if (!active || stop.signal.aborted) return
+    setPluginHooksConfigs(directory, result.hooksConfigs)
+  }
 
   async function observe(): Promise<void> {
     const eventDomain = ctx.event
@@ -52,6 +61,16 @@ export async function registerClaudeCodeHooks(
         if (event.type === "config.updated") {
           clearClaudeHooksConfigCache()
           clearPluginExtendedConfigCache()
+          clearPluginComponentsCache()
+          try {
+            const next = readRosterConfig(directory, { substituteDisabledProviderModels: false })
+            if (next.valid && next.config) currentConfig = next.config
+          } catch (error) {
+            if (active && !stop.signal.aborted) {
+              log("[opencode-v2] claude-code-hooks could not read live config", { error: String(error) })
+            }
+          }
+          await applyPluginHooks()
           continue
         }
         const data = event.data
@@ -97,6 +116,8 @@ export async function registerClaudeCodeHooks(
     clearAllStopHookActive()
     clearClaudeHooksConfigCache()
     clearPluginExtendedConfigCache()
+    setPluginHooksConfigs(directory, [])
+    clearPluginComponentsCache()
     const results = await Promise.allSettled([
       ...registrations.splice(0).map(async (registration) => registration.dispose()),
       watching,
@@ -106,6 +127,7 @@ export async function registerClaudeCodeHooks(
   }
 
   try {
+    await applyPluginHooks()
     registrations.push(
       await ctx.session.hook("prompt", async (event) => {
         if (!active) return

@@ -1,6 +1,7 @@
 import { isPlainRecord } from "@oh-my-opencode/utils/record-type-guard"
 import type { Plugin } from "@opencode/plugin"
 import type { ToolHooks } from "@opencode/plugin/promise/tool"
+import { getWorkForSession } from "../features/boulder-state"
 import { executePostToolUseHooks } from "../hooks/claude-code-hooks/post-tool-use"
 import { executePreToolUseHooks } from "../hooks/claude-code-hooks/pre-tool-use"
 import { log } from "../shared/logger"
@@ -57,10 +58,16 @@ function toolCallKey(event: BeforeEvent | AfterEvent): string {
   return JSON.stringify([String(event.sessionID), String(event.messageID), String(event.id)])
 }
 
-function resolveToolCwd(tool: string, input: Record<string, unknown>, directory: string): string {
-  if (tool.trim().toLowerCase() !== "shell" && tool.trim().toLowerCase() !== "bash") return directory
-  const explicitCwd = input.cwd
-  return typeof explicitCwd === "string" && explicitCwd.trim().length > 0 ? explicitCwd : directory
+function resolveToolCwd(tool: string, input: Record<string, unknown>, directory: string, sessionID: string): string {
+  const name = tool.trim().toLowerCase()
+  if (name !== "shell" && name !== "bash") return directory
+  // Stock 2.5.1 shell exposes workdir; V1 and existing fixtures use cwd.
+  for (const candidate of [input.cwd, input.workdir]) {
+    if (typeof candidate === "string" && candidate.trim().length > 0) return candidate
+  }
+  const worktreePath = getWorkForSession(directory, sessionID)?.worktree_path
+  // V2 Location.Info has no worktree field, so untracked sessions fall back to the location directory.
+  return typeof worktreePath === "string" && worktreePath.trim().length > 0 ? worktreePath : directory
 }
 
 export async function handleClaudeToolBefore(event: BeforeEvent, deps: ClaudeToolDeps): Promise<void> {
@@ -80,7 +87,7 @@ export async function handleClaudeToolBefore(event: BeforeEvent, deps: ClaudeToo
       sessionId: sessionID,
       toolName,
       toolInput: input,
-      cwd: resolveToolCwd(rawTool, input, deps.directory),
+      cwd: resolveToolCwd(rawTool, input, deps.directory, sessionID),
       toolUseId: String(event.id),
     },
     hooks,

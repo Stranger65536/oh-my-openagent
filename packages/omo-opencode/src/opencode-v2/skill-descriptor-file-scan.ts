@@ -116,7 +116,7 @@ function readFrontmatterPrefix(fd: number): ParsedFrontmatter {
   return { data: {} }
 }
 
-function readSkillFileMetadata(path: string, defaultName: string, provenance: SkillProvenance) {
+export function readSkillFileMetadata(path: string, defaultName: string, provenance: SkillProvenance) {
   return withCheckedSkillFile(path, provenance, (fd, opened) => {
     const parsed = readFrontmatterPrefix(fd)
     const data = parsed.data

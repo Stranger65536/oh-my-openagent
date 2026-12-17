@@ -6,6 +6,7 @@ import { resolveActiveBuiltinSkills, type BuiltinSkill } from "@oh-my-opencode/s
 import { getSkillSourceProvenance } from "@oh-my-opencode/skills-loader-core/opencode-skill-loader/config-source-discovery"
 import { normalizeSkillsConfig } from "@oh-my-opencode/skills-loader-core/opencode-skill-loader/merger/skills-config-normalizer"
 import { collectDisabledSkillAliases } from "@oh-my-opencode/skills-loader-core/opencode-skill-loader/skill-disable-config"
+import { skillProvenance } from "@oh-my-opencode/skills-loader-core/opencode-skill-loader/skill-provenance"
 import type {
   SkillDescriptor,
   SkillDescriptorRow,
@@ -14,12 +15,20 @@ import type {
 import type { OhMyOpenCodeConfig } from "../config"
 import type { SkillDefinition } from "../config/schema"
 import { getSystemMcpServerNames } from "../features/claude-code-mcp-loader"
-import type { SkillFileSource } from "./skill-descriptor-file-scan"
+import { errorType } from "../shared/error-type"
+import { log } from "../shared/logger"
+import { readSkillFileMetadata, type SkillFileSource } from "./skill-descriptor-file-scan"
 import { scanFileBackedSkillSources } from "./skill-descriptor-source-roots"
 
 export type SkillPreviewSource =
   | { readonly kind: "builtin"; readonly name: string; readonly builtin: BuiltinSkill }
-  | { readonly kind: "config"; readonly name: string; readonly entry: SkillDefinition; readonly hasFrom: boolean }
+  | {
+      readonly kind: "config"
+      readonly name: string
+      readonly entry: SkillDefinition
+      readonly hasFrom: boolean
+      readonly description?: string
+    }
   | SkillFileSource
 
 export type SkillPreviewCatalog = {
@@ -46,6 +55,7 @@ function buildConfigRows(
   ownerOverrides: Map<string, string>,
 ): SkillDescriptorRow[] {
   const normalized = normalizeSkillsConfig(config.skills)
+  const provenance = getSkillSourceProvenance(config.skills) ?? skillProvenance(directory, "project")
   const rows: SkillDescriptorRow[] = []
   for (const [name, entry] of Object.entries(normalized.entries)) {
     if (typeof entry === "boolean" || entry.disable === true) continue
@@ -61,21 +71,34 @@ function buildConfigRows(
         continue
       }
       if (!stat.isFile()) continue
-      if (typeof entry.agent === "string" && entry.agent.length > 0) {
-        const sourceId = `config:${name}`
-        rows.push({
-          kind: "config-entry",
+      let metadata
+      try {
+        metadata = readSkillFileMetadata(filePath, name, provenance)
+      } catch (error) {
+        log("[opencode-v2] skill config entry metadata unreadable; failing closed", {
           name,
-          scope: "config",
-          owner: entry.agent,
-          sourceId,
-          revision: `${stat.size}:${Math.trunc(stat.mtimeMs)}`,
+          errorType: errorType(error),
         })
-        sources.set(sourceId, { kind: "config", name, entry, hasFrom: true })
-      } else {
-        // Owner comes from the file frontmatter in V1; keep the config-key name and fail closed without reading it.
         rows.push({ kind: "unresolved", name })
+        continue
       }
+      const owner = typeof entry.agent === "string" && entry.agent.length > 0 ? entry.agent : metadata.owner
+      const sourceId = `config:${name}`
+      rows.push({
+        kind: "config-entry",
+        name,
+        scope: "config",
+        ...(owner ? { owner } : {}),
+        sourceId,
+        revision: metadata.revision,
+      })
+      sources.set(sourceId, {
+        kind: "config",
+        name,
+        entry,
+        hasFrom: true,
+        ...(metadata.description ? { description: metadata.description } : {}),
+      })
       continue
     }
     if (hasTemplate) {
@@ -158,7 +181,7 @@ export function previewSourceById(
 export function previewSourceDescription(source: SkillPreviewSource): string {
   if (source.kind === "builtin") return `(opencode - Skill) ${source.builtin.description}`
   if (source.kind === "file") return `(${source.scope} - Skill) ${source.description}`
-  return `(config - Skill) ${source.entry.description ?? ""}`
+  return `(config - Skill) ${source.entry.description || source.description || ""}`
 }
 
 export function previewSourceProvenance(config: OhMyOpenCodeConfig) {

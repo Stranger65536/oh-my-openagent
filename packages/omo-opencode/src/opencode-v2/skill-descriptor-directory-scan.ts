@@ -9,6 +9,7 @@ import {
   skillProvenance,
   type SkillProvenance,
 } from "@oh-my-opencode/skills-loader-core/opencode-skill-loader/skill-provenance"
+import { log } from "../shared/logger"
 import type { ScanSkillFileOptions } from "./skill-descriptor-file-scan"
 
 export type ScanFileSink = (options: ScanSkillFileOptions) => void
@@ -90,8 +91,16 @@ export function scanSkillDirectory(options: ScanDirectoryOptions): void {
     if (entry.name.startsWith(".")) continue
     const entryPath = join(discovered, entry.name)
     const entryProvenance = skillProvenance(entryPath, options.scope, provenance)
-    const resolved = checkSkillPath(entryPath, entryProvenance, true)
-    const stat = fs.statSync(resolved)
+    let resolved: string
+    let stat: fs.Stats
+    try {
+      resolved = checkSkillPath(entryPath, entryProvenance, true)
+      stat = fs.statSync(resolved)
+    } catch (error) {
+      if (!isAbsent(error, true)) throw error
+      log("[opencode-v2] skill directory entry missing; skipping", { path: entryPath, code: errorCode(error) })
+      continue
+    }
     if (stat.isDirectory()) {
       if (ancestry.has(resolved)) continue
       const candidates = [join(entryPath, "SKILL.md"), join(entryPath, `${entry.name}.md`)]
@@ -149,10 +158,16 @@ export function scanConfigSource(options: {
   const { source, configDir, baseProvenance } = options
   if (source.path.startsWith("http://") || source.path.startsWith("https://")) return
   const absolutePath = resolveConfigSourcePath(source.path, configDir)
-  if (!pathPresent(absolutePath, true)) throw new Error(`skill source missing: ${absolutePath}`)
+  let stat: fs.Stats
+  try {
+    stat = fs.statSync(absolutePath)
+  } catch (error) {
+    if (!isAbsent(error, true)) throw error
+    log("[opencode-v2] skill source missing; skipping", { path: absolutePath, code: errorCode(error) })
+    return
+  }
   const provenance = skillProvenance(absolutePath, "config", { ...baseProvenance, selectedRoot: absolutePath })
   if (provenance.kind === "project-auto") checkSkillPath(absolutePath, provenance, true)
-  const stat = fs.statSync(absolutePath)
   if (stat.isFile()) {
     if (extname(absolutePath).toLowerCase() !== ".md") return
     if (!matchesSourceGlob(absolutePath, dirname(absolutePath), source.glob)) return

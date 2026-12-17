@@ -12,6 +12,7 @@ import { z } from "zod"
 import { unsafeTestValue } from "../../../../test-support/unsafe-test-value"
 import type { OhMyOpenCodeConfig } from "../config"
 import { OhMyOpenCodeConfigSchema } from "../config"
+import { _flushForTesting, _resetLoggerForTesting, _setLoggerForTesting } from "../shared/logger"
 import { createMcpTestHost } from "./mcp-test-host"
 import { opencodeV2Server } from "./server-entry"
 import { createSessionHookTestHost } from "./session-hook-test-host"
@@ -297,25 +298,6 @@ function contextEvent(agent: string, skill?: { description: string; input: Recor
   return event
 }
 
-function readPaths(calls: unknown[][]): string[] {
-  return calls.map((call) => String(call[0]))
-}
-
-function watchReads() {
-  const readSpy = spyOn(fs, "readFileSync")
-  const openSpy = spyOn(fs, "openSync")
-  onTestFinished(() => {
-    readSpy.mockRestore()
-    openSpy.mockRestore()
-  })
-  return {
-    paths: () =>
-      [...readPaths(readSpy.mock.calls as unknown[][]), ...readPaths(openSpy.mock.calls as unknown[][])].filter(
-        (value) => !/^\d+$/.test(value),
-      ),
-  }
-}
-
 describe("OpenCode 2 preview skill tool gating and lifecycle", () => {
   test("#given valid config and a native skill tool #when registered #then it wraps the native tool and restores it on cleanup", async () => {
     const directory = tempProject()
@@ -497,15 +479,15 @@ describe("OpenCode 2 preview skill tool execution", () => {
     expect(host.permissionCalls[0]?.resources).toEqual(["git"])
   })
 
-  test("#given a from-config skill with explicit owner #when allowed #then the selected file is read only after permission and the V1 output is returned", async () => {
+  test("#given a from-config skill with explicit owner #when allowed #then metadata resolves before permission and the body is read only after permission", async () => {
     const directory = tempProject()
     const bodyPath = join(directory, "qa-from.md")
     writeFileSync(bodyPath, "---\nname: ignored-file-name\ndescription: From file\n---\nFROM_BODY_MARKER\n")
     const host = createHost(directory)
-    const reads = watchReads()
-    let readsAtAssert: string[] = []
+    const access = watchBodyAccess()
+    let bodyReadsAtAssert = -1
     host.setPermissionHandler(async () => {
-      readsAtAssert = reads.paths().filter((path) => path === bodyPath)
+      bodyReadsAtAssert = access.bodyReads([bodyPath])
     })
     const cleanup = await registerSkillTool(
       host.ctx,
@@ -517,11 +499,13 @@ describe("OpenCode 2 preview skill tool execution", () => {
 
     const text = resultText(await runSkill(host, { name: "qa-from" }))
 
-    expect(readsAtAssert).toEqual([])
+    expect(bodyReadsAtAssert).toBe(0)
+    expect(access.metadataBytes(bodyPath)).toBeGreaterThan(0)
+    expect(access.metadataBytes(bodyPath)).toBeLessThan(4096)
     expect(text).toContain("qa-from")
     expect(text).toContain(directory)
     expect(text).toContain("FROM_BODY_MARKER")
-    expect(reads.paths()).toContain(bodyPath)
+    expect(access.bodyReads([bodyPath])).toBeGreaterThan(0)
     expect(host.permissionCalls).toHaveLength(1)
   })
 
@@ -534,7 +518,7 @@ describe("OpenCode 2 preview skill tool execution", () => {
         throw new Error("Permission denied: skill")
       },
     })
-    const reads = watchReads()
+    const access = watchBodyAccess()
     const cleanup = await registerSkillTool(
       host.ctx,
       configWith({ skills: { "qa-denied": { from: "qa-denied.md", agent: "sisyphus" } } }),
@@ -545,15 +529,15 @@ describe("OpenCode 2 preview skill tool execution", () => {
 
     await expect(runSkill(host, { name: "qa-denied" })).rejects.toThrow("Permission denied: skill")
     expect(host.permissionCalls).toHaveLength(1)
-    expect(reads.paths()).not.toContain(bodyPath)
+    expect(access.bodyReads([bodyPath])).toBe(0)
   })
 
-  test("#given a from-config skill changes while permission is pending #when allowed #then it fails stale without reading the file", async () => {
+  test("#given a from-config skill changes while permission is pending #when allowed #then it fails stale without reading the file body", async () => {
     const directory = tempProject()
     const bodyPath = join(directory, "qa-changing.md")
     writeFileSync(bodyPath, "---\ndescription: Changing\n---\nBEFORE_MARKER\n")
     const host = createHost(directory)
-    const reads = watchReads()
+    const access = watchBodyAccess()
     host.setPermissionHandler(async () => {
       writeFileSync(bodyPath, "---\ndescription: Changing\n---\nAFTER_MARKER_CHANGED\n")
     })
@@ -567,7 +551,7 @@ describe("OpenCode 2 preview skill tool execution", () => {
 
     await expect(runSkill(host, { name: "qa-changing" })).rejects.toThrow("changed during authorization")
     expect(host.permissionCalls).toHaveLength(1)
-    expect(reads.paths()).not.toContain(bodyPath)
+    expect(access.bodyReads([bodyPath])).toBe(0)
   })
 
   test("#given unrelated and denied from-config skills #when an allowed inline skill loads #then none of their bodies are read", async () => {
@@ -577,7 +561,7 @@ describe("OpenCode 2 preview skill tool execution", () => {
     writeFileSync(unrelatedPath, "---\ndescription: Unrelated\n---\nUNRELATED_MARKER\n")
     writeFileSync(deniedPath, "---\ndescription: Denied\n---\nDENIED_MARKER\n")
     const host = createHost(directory)
-    const reads = watchReads()
+    const access = watchBodyAccess()
     const cleanup = await registerSkillTool(
       host.ctx,
       configWith({
@@ -595,16 +579,20 @@ describe("OpenCode 2 preview skill tool execution", () => {
     const text = resultText(await runSkill(host, { name: "qa-target" }))
 
     expect(text).toContain("TARGET_MARKER")
-    expect(reads.paths()).not.toContain(unrelatedPath)
-    expect(reads.paths()).not.toContain(deniedPath)
+    expect(access.bodyReads([unrelatedPath])).toBe(0)
+    expect(access.bodyReads([deniedPath])).toBe(0)
   })
 
-  test("#given a from-config skill without explicit owner #when requested #then it fails closed without permission or body read while other skills still resolve", async () => {
+  test("#given an ownerless from-config skill with frontmatter owner and description #when described and invoked #then metadata resolves without body read and owner restriction holds", async () => {
     const directory = tempProject()
     const ownerlessPath = join(directory, "qa-ownerless.md")
     writeFileSync(ownerlessPath, "---\nagent: atlas\ndescription: Ownerless\n---\nOWNERLESS_MARKER\n")
     const host = createHost(directory)
-    const reads = watchReads()
+    const access = watchBodyAccess()
+    let bodyReadsAtAssert = -1
+    host.setPermissionHandler(async () => {
+      bodyReadsAtAssert = access.bodyReads([ownerlessPath])
+    })
     const cleanup = await registerSkillTool(
       host.ctx,
       configWith({
@@ -617,11 +605,138 @@ describe("OpenCode 2 preview skill tool execution", () => {
     onTestFinished(async () => {
       await cleanup?.()
     })
+    const event = contextEvent("sisyphus", { description: "native", input: { type: "object" } })
+    await host.sessions.dispatch("context", event)
 
-    await expect(runSkill(host, { name: "qa-ownerless" })).rejects.toThrow("could not be resolved")
-    expect(host.permissionCalls).toHaveLength(0)
-    expect(reads.paths()).not.toContain(ownerlessPath)
+    expect(event.tools.skill?.description).not.toContain("<name>/qa-ownerless</name>")
+    expect(access.bodyReads([ownerlessPath])).toBe(0)
+    expect(access.metadataBytes(ownerlessPath)).toBeGreaterThan(0)
+    expect(access.metadataBytes(ownerlessPath)).toBeLessThan(4096)
+    await expect(runSkill(host, { name: "qa-ownerless" }, { agent: "sisyphus" })).rejects.toThrow(
+      'Skill "qa-ownerless" is restricted to agent "atlas"',
+    )
+    expect(bodyReadsAtAssert).toBe(0)
+    expect(host.permissionCalls.map((call) => call.resources)).toEqual([["qa-ownerless"]])
+    expect(access.bodyReads([ownerlessPath])).toBe(0)
+    expect(resultText(await runSkill(host, { name: "qa-ownerless" }, { agent: "atlas" }))).toContain("OWNERLESS_MARKER")
+    expect(access.bodyReads([ownerlessPath])).toBeGreaterThan(0)
     expect(resultText(await runSkill(host, { name: "qa-inline" }))).toContain("INLINE_MARKER")
+  })
+
+  test("#given an ownerless from-config skill without frontmatter owner #when described and invoked #then frontmatter description fallback is listed and permission precedes body", async () => {
+    const directory = tempProject()
+    const ownerlessPath = join(directory, "qa-ownerless-desc.md")
+    writeFileSync(ownerlessPath, "---\ndescription: Ownerless frontmatter description\n---\nOWNERLESS_DESC_MARKER\n")
+    const host = createHost(directory)
+    const access = watchBodyAccess()
+    let bodyReadsAtAssert = -1
+    host.setPermissionHandler(async () => {
+      bodyReadsAtAssert = access.bodyReads([ownerlessPath])
+    })
+    const cleanup = await registerSkillTool(
+      host.ctx,
+      configWith({ skills: { "qa-ownerless-desc": { from: "qa-ownerless-desc.md" } } }),
+    )
+    onTestFinished(async () => {
+      await cleanup?.()
+    })
+    const event = contextEvent("sisyphus", { description: "native", input: { type: "object" } })
+
+    await host.sessions.dispatch("context", event)
+
+    const description = event.tools.skill?.description ?? ""
+    expect(description).toContain("<name>/qa-ownerless-desc</name>")
+    expect(description).toContain("Ownerless frontmatter description")
+    expect(access.bodyReads([ownerlessPath])).toBe(0)
+    const text = resultText(await runSkill(host, { name: "qa-ownerless-desc" }))
+    expect(text).toContain("OWNERLESS_DESC_MARKER")
+    expect(bodyReadsAtAssert).toBe(0)
+    expect(access.bodyReads([ownerlessPath])).toBeGreaterThan(0)
+    expect(host.permissionCalls.map((call) => call.resources)).toEqual([["qa-ownerless-desc"]])
+  })
+
+  test("#given an ownerless from-config skill with malformed metadata #when requested #then it fails closed without permission or body read while other skills resolve", async () => {
+    const directory = tempProject()
+    const malformedPath = join(directory, "qa-ownerless-bad.md")
+    writeFileSync(malformedPath, "---\nagent: [atlas]\ndescription: Bad owner\n---\nBAD_OWNERLESS_MARKER\n")
+    const host = createHost(directory)
+    const access = watchBodyAccess()
+    const cleanup = await registerSkillTool(
+      host.ctx,
+      configWith({
+        skills: {
+          "qa-ownerless-bad": { from: "qa-ownerless-bad.md" },
+          "qa-inline": { template: "INLINE_MARKER", description: "Inline" },
+        },
+      }),
+    )
+    onTestFinished(async () => {
+      await cleanup?.()
+    })
+
+    await expect(runSkill(host, { name: "qa-ownerless-bad" })).rejects.toThrow("could not be resolved")
+    expect(host.permissionCalls).toHaveLength(0)
+    expect(access.bodyReads([malformedPath])).toBe(0)
+    expect(resultText(await runSkill(host, { name: "qa-inline" }))).toContain("INLINE_MARKER")
+  })
+
+  test("#given an ownerless from-config skill changes while permission is pending #when allowed #then it fails stale without reading the file body", async () => {
+    const directory = tempProject()
+    const bodyPath = join(directory, "qa-ownerless-changing.md")
+    writeFileSync(bodyPath, "---\ndescription: Changing\n---\nOWNERLESS_BEFORE_MARKER\n")
+    const host = createHost(directory)
+    const access = watchBodyAccess()
+    host.setPermissionHandler(async () => {
+      writeFileSync(bodyPath, "---\ndescription: Changed\n---\nOWNERLESS_AFTER_MARKER\n")
+    })
+    const cleanup = await registerSkillTool(
+      host.ctx,
+      configWith({ skills: { "qa-ownerless-changing": { from: "qa-ownerless-changing.md" } } }),
+    )
+    onTestFinished(async () => {
+      await cleanup?.()
+    })
+
+    await expect(runSkill(host, { name: "qa-ownerless-changing" })).rejects.toThrow("changed during authorization")
+    expect(host.permissionCalls).toHaveLength(1)
+    expect(access.bodyReads([bodyPath])).toBe(0)
+  })
+
+  test("#given config agent and description plus frontmatter metadata #when invoked #then config values take precedence", async () => {
+    const directory = tempProject()
+    const ownerPath = join(directory, "qa-precedence.md")
+    const descriptionPath = join(directory, "qa-precedence-desc.md")
+    writeFileSync(ownerPath, "---\nagent: atlas\ndescription: Frontmatter owner description\n---\nPRECEDENCE_MARKER\n")
+    writeFileSync(descriptionPath, "---\ndescription: Frontmatter description\n---\nPRECEDENCE_DESC_MARKER\n")
+    const host = createHost(directory)
+    const access = watchBodyAccess()
+    const cleanup = await registerSkillTool(
+      host.ctx,
+      configWith({
+        skills: {
+          "qa-precedence": { from: "qa-precedence.md", agent: "sisyphus" },
+          "qa-precedence-desc": { from: "qa-precedence-desc.md", description: "Config description" },
+        },
+      }),
+    )
+    onTestFinished(async () => {
+      await cleanup?.()
+    })
+    const event = contextEvent("sisyphus", { description: "native", input: { type: "object" } })
+    await host.sessions.dispatch("context", event)
+
+    expect(event.tools.skill?.description).toContain("<name>/qa-precedence-desc</name>")
+    expect(event.tools.skill?.description).toContain("Config description")
+    expect(event.tools.skill?.description).not.toContain("Frontmatter description")
+    expect(resultText(await runSkill(host, { name: "qa-precedence" }, { agent: "sisyphus" }))).toContain(
+      "PRECEDENCE_MARKER",
+    )
+    await expect(runSkill(host, { name: "qa-precedence" }, { agent: "atlas" })).rejects.toThrow(
+      'Skill "qa-precedence" is restricted to agent "sisyphus"',
+    )
+    expect(access.bodyReads([ownerPath])).toBeGreaterThan(0)
+    expect(resultText(await runSkill(host, { name: "qa-precedence-desc" }))).toContain("PRECEDENCE_DESC_MARKER")
+    expect(access.bodyReads([descriptionPath])).toBeGreaterThan(0)
   })
 
   test("#given an owner-restricted skill #when invoked by another OmO agent #then permission is asserted first and the body is not returned", async () => {
@@ -920,8 +1035,11 @@ describe("OpenCode 2 preview skill tool file-backed sources", () => {
     expect(host.permissionCalls[0]?.resources).toEqual(["qa-file-source"])
   })
 
-  test("#given a configured skills.sources path that is missing #when any skill is invoked #then discovery fails closed without body read", async () => {
+  test("#given a configured skills.sources path that is missing #when a skill is invoked #then the missing source is skipped with a log and resolution continues", async () => {
     const directory = tempProject()
+    const logFile = join(directory, "missing-source.log")
+    _setLoggerForTesting({ filePath: logFile })
+    onTestFinished(() => _resetLoggerForTesting())
     const host = createHost(directory)
     const cleanup = await registerSkillTool(
       host.ctx,
@@ -936,8 +1054,150 @@ describe("OpenCode 2 preview skill tool file-backed sources", () => {
       await cleanup?.()
     })
 
+    expect(resultText(await runSkill(host, { name: "qa-inline" }))).toContain("INLINE_BODY")
+    expect(host.permissionCalls.map((call) => call.resources)).toEqual([["qa-inline"]])
+    _flushForTesting()
+    const logText = fs.existsSync(logFile) ? fs.readFileSync(logFile, "utf8") : ""
+    expect(logText).toContain("skill source missing; skipping")
+    expect(logText).not.toContain("skill descriptor scan incomplete")
+  })
+
+  test("#given a host opencode skills.paths entry that is missing #when a skill is invoked #then the missing host source is skipped and resolution continues", async () => {
+    const directory = tempProject()
+    const logFile = join(directory, "missing-host-source.log")
+    _setLoggerForTesting({ filePath: logFile })
+    onTestFinished(() => _resetLoggerForTesting())
+    writeRootSkillFile(
+      directory,
+      ".opencode/opencode.json",
+      JSON.stringify({ skills: { paths: ["missing-host-source"] } }),
+    )
+    const host = createHost(directory)
+    const cleanup = await registerSkillTool(
+      host.ctx,
+      configWith({ skills: { "qa-inline": { description: "Inline", template: "INLINE_BODY" } } }),
+    )
+    onTestFinished(async () => {
+      await cleanup?.()
+    })
+
+    expect(resultText(await runSkill(host, { name: "qa-inline" }))).toContain("INLINE_BODY")
+    expect(host.permissionCalls.map((call) => call.resources)).toEqual([["qa-inline"]])
+    _flushForTesting()
+    const logText = fs.existsSync(logFile) ? fs.readFileSync(logFile, "utf8") : ""
+    expect(logText).toContain("skill source missing; skipping")
+    expect(logText).not.toContain("skill descriptor scan incomplete")
+  })
+
+  test("#given a missing explicit source beside malformed explicit source metadata #when a skill is invoked #then missing is skipped and malformed metadata still fails closed", async () => {
+    const directory = tempProject()
+    const badFile = writeSkillFile(directory, "sources", "qa-bad-explicit", {
+      description: "Bad explicit",
+      body: "BAD_EXPLICIT_BODY",
+    })
+    writeFileSync(badFile, "---\nname: [broken\ndescription: bad\n---\nBAD_EXPLICIT_BODY\n")
+    const host = createHost(directory)
+    const access = watchBodyAccess()
+    const cleanup = await registerSkillTool(
+      host.ctx,
+      configWith({
+        skills: {
+          sources: ["missing-source-dir", "sources"],
+          "qa-inline": { description: "Inline", template: "INLINE_BODY" },
+        },
+      }),
+    )
+    onTestFinished(async () => {
+      await cleanup?.()
+    })
+
     await expect(runSkill(host, { name: "qa-inline" })).rejects.toThrow("could not be resolved")
     expect(host.permissionCalls).toHaveLength(0)
+    expect(access.bodyReads([badFile])).toBe(0)
+  })
+
+  test("#given a non-git project tree #when a skill exists in an ancestor project directory #then project discovery walks ancestors like V1", async () => {
+    const env = isolateEnv()
+    onTestFinished(env.restore)
+    const root = mkdtempSync(join(tmpdir(), "omo-v2-skill-nongit-"))
+    onTestFinished(() => rmSync(root, { recursive: true, force: true }))
+    const workspace = join(root, "workspace")
+    const session = join(workspace, "apps", "child")
+    mkdirSync(session, { recursive: true })
+    writeSkillFile(workspace, ".opencode/skills", "qa-nongit-opencode", {
+      description: "Non-git opencode ancestor",
+      body: "NONGIT_OPENCODE_BODY",
+    })
+    writeSkillFile(workspace, ".claude/skills", "qa-nongit-claude", {
+      description: "Non-git claude ancestor",
+      body: "NONGIT_CLAUDE_BODY",
+    })
+    writeSkillFile(workspace, ".agents/skills", "qa-nongit-agents", {
+      description: "Non-git agents ancestor",
+      body: "NONGIT_AGENTS_BODY",
+    })
+    const host = createHost(session)
+    const cleanup = await registerSkillTool(host.ctx, configWith())
+    onTestFinished(async () => {
+      await cleanup?.()
+    })
+
+    expect(resultText(await runSkill(host, { name: "qa-nongit-opencode" }))).toContain("NONGIT_OPENCODE_BODY")
+    expect(resultText(await runSkill(host, { name: "qa-nongit-claude" }))).toContain("NONGIT_CLAUDE_BODY")
+    expect(resultText(await runSkill(host, { name: "qa-nongit-agents" }))).toContain("NONGIT_AGENTS_BODY")
+    expect(host.permissionCalls.map((call) => call.resources)).toEqual([
+      ["qa-nongit-opencode"],
+      ["qa-nongit-claude"],
+      ["qa-nongit-agents"],
+    ])
+  })
+
+  test("#given a git project #when a skill exists above the worktree root #then project discovery stops at the worktree root", async () => {
+    const env = isolateEnv()
+    onTestFinished(env.restore)
+    const root = mkdtempSync(join(tmpdir(), "omo-v2-skill-git-bound-"))
+    onTestFinished(() => rmSync(root, { recursive: true, force: true }))
+    const workspace = join(root, "repo")
+    const session = join(workspace, "apps", "child")
+    mkdirSync(join(workspace, ".git"), { recursive: true })
+    mkdirSync(session, { recursive: true })
+    writeSkillFile(workspace, ".opencode/skills", "qa-git-inside", {
+      description: "Inside worktree",
+      body: "GIT_INSIDE_BODY",
+    })
+    writeSkillFile(root, ".opencode/skills", "qa-git-outside", {
+      description: "Outside worktree",
+      body: "GIT_OUTSIDE_BODY",
+    })
+    const host = createHost(session)
+    const cleanup = await registerSkillTool(host.ctx, configWith())
+    onTestFinished(async () => {
+      await cleanup?.()
+    })
+
+    expect(resultText(await runSkill(host, { name: "qa-git-inside" }))).toContain("GIT_INSIDE_BODY")
+    await expect(runSkill(host, { name: "qa-git-outside" })).rejects.toThrow("not found")
+  })
+
+  test("#given a dangling skill directory entry #when a sibling skill is invoked #then the missing entry is skipped and resolution continues", async () => {
+    const directory = tempProject()
+    writeSkillFile(directory, ".opencode/skills", "qa-valid-sibling", {
+      description: "Valid sibling",
+      body: "VALID_SIBLING_BODY",
+    })
+    const skillRoot = join(directory, ".opencode", "skills")
+    const target = join(directory, "dangling-target")
+    mkdirSync(target, { recursive: true })
+    if (!tryDirectoryLink(target, join(skillRoot, "qa-dangling"))) return
+    rmSync(target, { recursive: true, force: true })
+    const host = createHost(directory)
+    const cleanup = await registerSkillTool(host.ctx, configWith())
+    onTestFinished(async () => {
+      await cleanup?.()
+    })
+
+    expect(resultText(await runSkill(host, { name: "qa-valid-sibling" }))).toContain("VALID_SIBLING_BODY")
+    expect(host.permissionCalls.map((call) => call.resources)).toEqual([["qa-valid-sibling"]])
   })
 
   test("#given a project skills.sources path outside the project #when any skill is invoked #then discovery fails closed without permission or body read", async () => {

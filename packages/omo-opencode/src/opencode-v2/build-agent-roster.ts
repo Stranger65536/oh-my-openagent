@@ -1,23 +1,36 @@
 import type { AgentConfig } from "@opencode-ai/sdk"
 import { Agent, Model, Provider, type Plugin } from "@opencode/plugin"
-import type { AgentEditor } from "@opencode/plugin/promise/agent"
 import { createBuiltinAgents } from "../agents/builtin-agents"
 import { createSisyphusJuniorAgentWithOverrides } from "../agents/sisyphus-junior"
 import type { OhMyOpenCodeConfig } from "../config"
+import { buildPlanDemoteConfig } from "../plugin-handlers/plan-model-inheritance"
 import { buildPrometheusAgentConfig } from "../plugin-handlers/prometheus-agent-config-builder"
 import { migrateDisabledAgents } from "../shared/disabled-agents"
 import { isProviderDisabled } from "../shared/disabled-providers"
 import { log } from "../shared/logger"
+import {
+  hiddenBuildContribution,
+  nativePlanConfig,
+  openCodeBuilderConfig,
+  planDemotionContribution,
+  readNativeAgent,
+  resolvePlanModel,
+  type Contribution,
+} from "./native-agent-roster"
 import { applyAgentPermissions } from "./roster-permissions"
-
-type Contribution = (editor: AgentEditor) => void
 
 export async function buildAgentRoster(
   ctx: Plugin.Context,
   config: OhMyOpenCodeConfig,
   prometheusMdOnlyGuardActive = false,
 ): Promise<Contribution[]> {
-  const [{ data: models }, { data: hostDefault }] = await Promise.all([ctx.model.list(), ctx.model.default()])
+  const directory = ctx.location.directory
+  const [{ data: models }, { data: hostDefault }, nativePlan, nativeBuild] = await Promise.all([
+    ctx.model.list(),
+    ctx.model.default(),
+    readNativeAgent(ctx, "plan", directory),
+    readNativeAgent(ctx, "build", directory),
+  ])
   const disabledProviders = config.disabled_providers ?? []
   const enabled = models.filter(
     (model) => model.enabled && !isProviderDisabled(`${model.providerID}/${model.id}`, disabledProviders),
@@ -26,7 +39,6 @@ export async function buildAgentRoster(
   const defaultRef = hostDefault && `${hostDefault.providerID}/${hostDefault.id}`
   const defaultModel = defaultRef && catalog.has(defaultRef) ? defaultRef : undefined
   const disabled = migrateDisabledAgents(config.disabled_agents)
-  const directory = ctx.location.directory
   const agents = await createBuiltinAgents(
     disabled,
     config.agents,
@@ -45,10 +57,13 @@ export async function buildAgentRoster(
     catalog,
   )
 
+  let planContribution: Contribution | undefined
+  let buildContribution: Contribution | undefined
   if (agents.sisyphus && !agents.sisyphus.disable && !config.sisyphus_agent?.disabled) {
-    if (!disabled.includes("prometheus") && config.sisyphus_agent?.planner_enabled !== false) {
+    const plannerEnabled = config.sisyphus_agent?.planner_enabled !== false
+    if (!disabled.includes("prometheus") && plannerEnabled) {
       agents.prometheus = await buildPrometheusAgentConfig({
-        configAgentPlan: undefined,
+        configAgentPlan: nativePlanConfig(nativePlan),
         pluginPrometheusOverride: config.agents?.prometheus,
         userCategories: config.categories,
         currentModel: defaultModel,
@@ -62,9 +77,38 @@ export async function buildAgentRoster(
         agents.atlas?.model,
       )
     }
+    if (config.sisyphus_agent?.default_builder_enabled ?? false) {
+      agents["OpenCode-Builder"] = openCodeBuilderConfig(
+        nativeBuild,
+        config.agents?.["OpenCode-Builder"] as Record<string, unknown> | undefined,
+      )
+    }
+    if (!disabled.includes("prometheus") && plannerEnabled && (config.sisyphus_agent?.replace_plan ?? true)) {
+      const demoteConfig = buildPlanDemoteConfig(
+        agents.prometheus as Record<string, unknown> | undefined,
+        config.agents?.plan as Record<string, unknown> | undefined,
+      )
+      const rawModel = typeof demoteConfig.model === "string" ? demoteConfig.model : undefined
+      if (rawModel === undefined) {
+        planContribution = planDemotionContribution(nativePlan, demoteConfig, undefined)
+      } else {
+        const variant =
+          typeof demoteConfig.reasoning === "string"
+            ? demoteConfig.reasoning
+            : typeof demoteConfig.variant === "string"
+              ? demoteConfig.variant
+              : undefined
+        const model = resolvePlanModel(rawModel, variant, enabled)
+        if (model) planContribution = planDemotionContribution(nativePlan, demoteConfig, model)
+        else log("[opencode-v2] plan model is unavailable; skipping plan demotion", { model: rawModel })
+      }
+    }
+    buildContribution = hiddenBuildContribution(nativeBuild)
   }
 
-  return Object.entries(agents).flatMap(([id, agent]) => {
+  let sisyphusRegistered = false
+  let prometheusRegistered = false
+  const contributions = Object.entries(agents).flatMap(([id, agent]) => {
     if (agent.disable) return []
     const selection = agent.model ?? defaultModel
     // V2 would substitute a different model if the selected one disappears.
@@ -77,6 +121,8 @@ export async function buildAgentRoster(
       })
       return []
     }
+    if (id === "sisyphus") sisyphusRegistered = true
+    if (id === "prometheus") prometheusRegistered = true
     const variant =
       typeof agent.variant === "string" && model.variants?.some((entry) => entry.id === agent.variant)
         ? Model.VariantID.make(agent.variant)
@@ -95,6 +141,11 @@ export async function buildAgentRoster(
       ),
     ]
   })
+  if (sisyphusRegistered) {
+    if (planContribution && prometheusRegistered) contributions.push(planContribution)
+    if (buildContribution) contributions.push(buildContribution)
+  }
+  return contributions
 }
 
 function contribution(

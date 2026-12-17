@@ -20,6 +20,11 @@ function createHost(directory: string, models = [availableModel], defaultAgent =
   const nativeMode = defaultAgent === "explore" ? "primary" : "subagent"
   const custom = Agent.Info.default(Agent.ID.make("custom"))
   const build = Agent.Info.default(Agent.ID.make("build"))
+  build.description = "Native build description"
+  build.steps = 7
+  const plan = Agent.Info.default(Agent.ID.make("plan"))
+  plan.description = "Native plan description"
+  plan.color = "#123456"
   const denyPrivateRead = { action: "read", resource: "private", effect: "deny" } as const
   native.permissions.push(denyPrivateRead)
   build.permissions.push(denyPrivateRead)
@@ -45,6 +50,7 @@ function createHost(directory: string, models = [availableModel], defaultAgent =
       ["explore", { ...structuredClone(native), mode: nativeMode }],
       ["custom", structuredClone(custom)],
       ["build", structuredClone(build)],
+      ["plan", structuredClone(plan)],
     ])
     replay?.({
       list: () => [...agents.values()],
@@ -68,6 +74,9 @@ function createHost(directory: string, models = [availableModel], defaultAgent =
     options: { experimentalV2: true },
     location: { directory },
     agent: {
+      async list() {
+        return { data: roster }
+      },
       async get({ agentID }: { agentID: string }) {
         return { data: roster.find(({ id }) => id === agentID) }
       },
@@ -406,6 +415,366 @@ describe("OpenCode 2 preview roster", () => {
   })
 })
 
+describe("OpenCode 2 preview native plan and build roster", () => {
+  const variantModel = {
+    ...availableModel,
+    variants: [{ id: Model.VariantID.make("high") }],
+  }
+
+  test("#given native plan and build #when the roster registers #then Prometheus inherits native plan and plan and build are demoted", async () => {
+    // given
+    const fixture = project()
+    writeFileSync(
+      fixture.configFile,
+      JSON.stringify({
+        "[opencode]": {
+          agents: {
+            sisyphus: { model: "fixture/worker" },
+            prometheus: { model: "fixture/worker", variant: "high", temperature: 0.3, top_p: 0.9 },
+          },
+        },
+      }),
+    )
+    const host = createHost(fixture.directory, [variantModel])
+
+    // when
+    const cleanup = await opencodeV2Server.setup(host.ctx)
+    try {
+      // then
+      expect(host.get("prometheus")).toMatchObject({
+        mode: "primary",
+        description: "Native plan description (Prometheus - OhMyOpenCode)",
+        color: "#123456",
+        model: { providerID: "fixture", id: "worker", variant: "high" },
+        request: { body: { temperature: 0.3, top_p: 0.9 } },
+      })
+      expect(host.get("plan")).toMatchObject({
+        mode: "subagent",
+        hidden: true,
+        description: "Native plan description",
+        color: "#123456",
+        model: { providerID: "fixture", id: "worker", variant: "high" },
+        request: { body: { temperature: 0.3, top_p: 0.9 } },
+      })
+      expect(host.get("build")).toMatchObject({
+        mode: "primary",
+        hidden: true,
+        description: "Native build description",
+        steps: 7,
+      })
+      expect(host.get("build")?.permissions).toContainEqual({ action: "read", resource: "private", effect: "deny" })
+      expect(host.get("OpenCode-Builder")).toBeUndefined()
+    } finally {
+      await cleanup?.()
+    }
+    expect(host.get("plan")).toMatchObject({ mode: "primary", hidden: false, description: "Native plan description" })
+    expect(host.get("plan")?.model).toBeUndefined()
+    expect(host.get("build")).toMatchObject({ mode: "primary", hidden: false, description: "Native build description" })
+    expect(host.get("prometheus")).toBeUndefined()
+  })
+
+  test("#given replace_plan false #when the roster registers #then native plan stays primary and Prometheus still registers", async () => {
+    // given
+    const fixture = project()
+    writeFileSync(
+      fixture.configFile,
+      JSON.stringify({
+        "[opencode]": {
+          sisyphus_agent: { replace_plan: false },
+          agents: { sisyphus: { model: "fixture/worker" }, prometheus: { model: "fixture/worker" } },
+        },
+      }),
+    )
+    const host = createHost(fixture.directory, [availableModel])
+
+    // when
+    const cleanup = await opencodeV2Server.setup(host.ctx)
+    try {
+      // then
+      expect(host.get("prometheus")).toMatchObject({ mode: "primary", model: { providerID: "fixture", id: "worker" } })
+      expect(host.get("plan")).toMatchObject({ mode: "primary", hidden: false, description: "Native plan description" })
+      expect(host.get("plan")?.model).toBeUndefined()
+      expect(host.get("build")).toMatchObject({ hidden: true, mode: "primary" })
+    } finally {
+      await cleanup?.()
+    }
+  })
+
+  test.each([
+    { label: "disabled agent list", config: { disabled_agents: ["prometheus"], agents: {} } },
+    { label: "agent disable flag", config: { agents: { prometheus: { model: "fixture/worker", disable: true } } } },
+  ])(
+    "#given Prometheus is disabled ($label) #when Sisyphus registers #then native plan is not demoted",
+    async ({ config }) => {
+      // given
+      const fixture = project()
+      writeFileSync(
+        fixture.configFile,
+        JSON.stringify({
+          "[opencode]": {
+            ...config,
+            agents: {
+              sisyphus: { model: "fixture/worker" },
+              ...(config.agents ?? {}),
+            },
+          },
+        }),
+      )
+      const host = createHost(fixture.directory, [availableModel])
+
+      // when
+      const cleanup = await opencodeV2Server.setup(host.ctx)
+      try {
+        // then
+        expect(host.get("prometheus")).toBeUndefined()
+        expect(host.get("plan")).toMatchObject({
+          mode: "primary",
+          hidden: false,
+          description: "Native plan description",
+        })
+        expect(host.get("plan")?.model).toBeUndefined()
+        expect(host.get("build")).toMatchObject({ hidden: true, mode: "primary" })
+      } finally {
+        await cleanup?.()
+      }
+    },
+  )
+
+  test("#given a plan override #when replace_plan is enabled #then plan inherits the override model settings over Prometheus", async () => {
+    // given
+    const fixture = project()
+    writeFileSync(
+      fixture.configFile,
+      JSON.stringify({
+        "[opencode]": {
+          agents: {
+            sisyphus: { model: "fixture/worker" },
+            prometheus: { model: "fixture/worker", variant: "high", temperature: 0.3, top_p: 0.9 },
+            plan: { model: "fixture/worker", temperature: 0.5, top_p: 0.4 },
+          },
+        },
+      }),
+    )
+    const host = createHost(fixture.directory, [variantModel])
+
+    // when
+    const cleanup = await opencodeV2Server.setup(host.ctx)
+    try {
+      // then
+      expect(host.get("plan")).toMatchObject({
+        mode: "subagent",
+        hidden: true,
+        model: { providerID: "fixture", id: "worker", variant: "high" },
+        request: { body: { temperature: 0.5, top_p: 0.4 } },
+      })
+    } finally {
+      await cleanup?.()
+    }
+  })
+
+  test("#given default_builder_enabled true #when the roster registers #then OpenCode-Builder uses native build and the override", async () => {
+    // given
+    const fixture = project()
+    writeFileSync(
+      fixture.configFile,
+      JSON.stringify({
+        "[opencode]": {
+          sisyphus_agent: { default_builder_enabled: true },
+          agents: {
+            sisyphus: { model: "fixture/worker" },
+            "OpenCode-Builder": {
+              description: "Builder override",
+              color: "#ABCDEF",
+              temperature: 0.4,
+              top_p: 0.6,
+            },
+          },
+        },
+      }),
+    )
+    const host = createHost(fixture.directory, [availableModel])
+
+    // when
+    const cleanup = await opencodeV2Server.setup(host.ctx)
+    try {
+      // then
+      expect(host.get("OpenCode-Builder")).toMatchObject({
+        name: "OpenCode-Builder",
+        description: "Builder override",
+        color: "#ABCDEF",
+        mode: "primary",
+        model: { providerID: "fixture", id: "worker" },
+        steps: 7,
+        request: { body: { temperature: 0.4, top_p: 0.6 } },
+      })
+      expect(host.get("OpenCode-Builder")?.permissions).toContainEqual({
+        action: "read",
+        resource: "private",
+        effect: "deny",
+      })
+      expect(host.get("build")).toMatchObject({
+        hidden: true,
+        mode: "primary",
+        description: "Native build description",
+      })
+    } finally {
+      await cleanup?.()
+    }
+    expect(host.get("OpenCode-Builder")).toBeUndefined()
+    expect(host.get("build")).toMatchObject({ hidden: false, mode: "primary" })
+  })
+
+  test("#given default_builder_enabled false #when the roster registers #then OpenCode-Builder is absent and native build is preserved", async () => {
+    // given
+    const fixture = project()
+    writeFileSync(
+      fixture.configFile,
+      JSON.stringify({
+        "[opencode]": { agents: { sisyphus: { model: "fixture/worker" } } },
+      }),
+    )
+    const host = createHost(fixture.directory, [availableModel])
+
+    // when
+    const cleanup = await opencodeV2Server.setup(host.ctx)
+    try {
+      // then
+      expect(host.get("OpenCode-Builder")).toBeUndefined()
+      expect(host.get("build")).toMatchObject({
+        hidden: true,
+        mode: "primary",
+        description: "Native build description",
+        steps: 7,
+      })
+    } finally {
+      await cleanup?.()
+    }
+  })
+
+  test("#given sisyphus disabled #when the roster registers #then native build and plan stay unchanged", async () => {
+    // given
+    const fixture = project()
+    writeFileSync(
+      fixture.configFile,
+      JSON.stringify({
+        "[opencode]": {
+          sisyphus_agent: { disabled: true, default_builder_enabled: true },
+          agents: { sisyphus: { model: "fixture/worker" } },
+        },
+      }),
+    )
+    const host = createHost(fixture.directory, [availableModel])
+
+    // when
+    const cleanup = await opencodeV2Server.setup(host.ctx)
+    try {
+      // then
+      expect(host.get("build")).toMatchObject({ hidden: false, mode: "primary" })
+      expect(host.get("plan")).toMatchObject({ hidden: false, mode: "primary" })
+      expect(host.get("prometheus")).toBeUndefined()
+      expect(host.get("OpenCode-Builder")).toBeUndefined()
+    } finally {
+      await cleanup?.()
+    }
+  })
+
+  test("#given unavailable models #when the catalog changes #then plan demotion and builder availability follow the catalog and reload restores native fields", async () => {
+    // given
+    const fixture = project()
+    const writeConfig = (config: object) => writeFileSync(fixture.configFile, JSON.stringify({ "[opencode]": config }))
+    const base = {
+      sisyphus_agent: { default_builder_enabled: true },
+      agents: {
+        sisyphus: { model: "fixture/worker" },
+        prometheus: { model: "fixture/worker" },
+        plan: { model: "fixture/missing" },
+      },
+    }
+    writeConfig(base)
+    const host = createHost(fixture.directory, [availableModel])
+    const cleanup = await opencodeV2Server.setup(host.ctx)
+    try {
+      expect(host.get("prometheus")).toBeDefined()
+      expect(host.get("OpenCode-Builder")).toBeDefined()
+      expect(host.get("plan")).toMatchObject({ mode: "primary", hidden: false })
+      expect(host.get("build")).toMatchObject({ hidden: true })
+
+      // when the plan model becomes available through a config update
+      writeConfig({ ...base, agents: { ...base.agents, plan: { model: "fixture/worker", temperature: 0.2 } } })
+      await host.expectRefresh(() => host.emit("config.updated"))
+
+      // then
+      expect(host.get("plan")).toMatchObject({
+        mode: "subagent",
+        hidden: true,
+        model: { providerID: "fixture", id: "worker" },
+        request: { body: { temperature: 0.2 } },
+      })
+
+      // when the provider disappears
+      host.changeCatalog([])
+      await host.expectRefresh(() => host.emit("model.updated"))
+
+      // then the native roster is restored without OmO contributions
+      expect(host.get("sisyphus")).toBeUndefined()
+      expect(host.get("prometheus")).toBeUndefined()
+      expect(host.get("OpenCode-Builder")).toBeUndefined()
+      expect(host.get("plan")).toMatchObject({ mode: "primary", hidden: false })
+      expect(host.get("plan")?.model).toBeUndefined()
+      expect(host.get("build")).toMatchObject({ hidden: false, mode: "primary" })
+
+      // when the provider returns
+      host.changeCatalog([availableModel])
+      await host.expectRefresh(() => host.emit("model.updated"))
+
+      // then the configured roster returns
+      expect(host.get("sisyphus")).toBeDefined()
+      expect(host.get("prometheus")).toBeDefined()
+      expect(host.get("OpenCode-Builder")).toBeDefined()
+      expect(host.get("plan")).toMatchObject({ mode: "subagent", hidden: true })
+      expect(host.get("build")).toMatchObject({ hidden: true, mode: "primary" })
+    } finally {
+      await cleanup?.()
+    }
+    expect(host.get("plan")).toMatchObject({ mode: "primary", hidden: false })
+    expect(host.get("build")).toMatchObject({ hidden: false, mode: "primary" })
+    expect(host.get("OpenCode-Builder")).toBeUndefined()
+  })
+
+  test("#given a disabled provider #when the roster registers #then new native roster agents are absent and native plan and build stay unchanged", async () => {
+    // given
+    const fixture = project()
+    writeFileSync(
+      fixture.configFile,
+      JSON.stringify({
+        "[opencode]": {
+          sisyphus_agent: { default_builder_enabled: true },
+          disabled_providers: ["fixture"],
+          agents: {
+            sisyphus: { model: "fixture/worker" },
+            prometheus: { model: "fixture/worker" },
+            "OpenCode-Builder": { model: "fixture/worker" },
+          },
+        },
+      }),
+    )
+    const host = createHost(fixture.directory, [availableModel])
+
+    // when
+    const cleanup = await opencodeV2Server.setup(host.ctx)
+    try {
+      // then
+      expect(host.get("sisyphus")).toBeUndefined()
+      expect(host.get("prometheus")).toBeUndefined()
+      expect(host.get("OpenCode-Builder")).toBeUndefined()
+      expect(host.get("plan")).toMatchObject({ mode: "primary", hidden: false })
+      expect(host.get("build")).toMatchObject({ mode: "primary", hidden: false })
+    } finally {
+      await cleanup?.()
+    }
+  })
+})
+
 describe("OpenCode 2 preview model selection", () => {
   const preferred = {
     ...availableModel,
@@ -473,10 +842,13 @@ describe("OpenCode 2 preview model selection", () => {
   ])("honors canonical catalog reasoning: $label", async ({ model, reasoning = "high", variants, expected, site }) => {
     // given
     const fixture = project()
-    writeFileSync(fixture.configFile, JSON.stringify({
-      models: { preview: { model, reasoning } },
-      "[opencode]": site ?? { agents: { build: { model: "preview" } } },
-    }))
+    writeFileSync(
+      fixture.configFile,
+      JSON.stringify({
+        models: { preview: { model, reasoning } },
+        "[opencode]": site ?? { agents: { build: { model: "preview" } } },
+      }),
+    )
     const host = createHost(fixture.directory, [
       availableModel,
       { ...preferred, variants: variants.map((id) => ({ id: Model.VariantID.make(id) })) },
@@ -548,36 +920,45 @@ describe("OpenCode 2 preview tool hook", () => {
     { label: "invalid config", preview: true, config: { disabled_tools: "grep" }, active: [] },
     { label: "preview off", preview: false, config: {}, active: [] },
     { label: "unsupported host", preview: true, version: "2.6.0", config: {}, active: [] },
-  ])("wraps only enabled search tools and restores them on unload: $label", async ({ preview, config, version, active }) => {
-    const fixture = project()
-    writeFileSync(fixture.configFile, JSON.stringify({ "[opencode]": config }))
-    const stock = ["glob", "grep"].map((name): Info => ({
-      name,
-      description: name,
-      options: { codemode: false },
-      input: { type: "object" },
-      output: { type: "array", items: { type: "object" } },
-      execute: async () => ({ output: [] }),
-    }))
-    const host = createHost(fixture.directory, [availableModel], "custom", stock)
+  ])(
+    "wraps only enabled search tools and restores them on unload: $label",
+    async ({ preview, config, version, active }) => {
+      const fixture = project()
+      writeFileSync(fixture.configFile, JSON.stringify({ "[opencode]": config }))
+      const stock = ["glob", "grep"].map((name): Info => ({
+        name,
+        description: name,
+        options: { codemode: false },
+        input: { type: "object" },
+        output: { type: "array", items: { type: "object" } },
+        execute: async () => ({ output: [] }),
+      }))
+      const host = createHost(fixture.directory, [availableModel], "custom", stock)
 
-    const cleanup = await opencodeV2Server.setup({
-      ...host.ctx,
-      app: { ...host.ctx.app, version: version ?? host.ctx.app.version },
-      options: { experimentalV2: preview },
-    })
-    try {
-      const transformed = host.tools.snapshot()
-      expect(stock.filter((tool) => transformed.get(tool.name)?.execute !== tool.execute).map((tool) => tool.name))
-        .toEqual(active)
-    } finally {
-      await cleanup?.()
-    }
-    expect([...host.tools.snapshot().values()].map((tool) => tool.execute)).toEqual(stock.map((tool) => tool.execute))
-  })
+      const cleanup = await opencodeV2Server.setup({
+        ...host.ctx,
+        app: { ...host.ctx.app, version: version ?? host.ctx.app.version },
+        options: { experimentalV2: preview },
+      })
+      try {
+        const transformed = host.tools.snapshot()
+        expect(
+          stock.filter((tool) => transformed.get(tool.name)?.execute !== tool.execute).map((tool) => tool.name),
+        ).toEqual(active)
+      } finally {
+        await cleanup?.()
+      }
+      expect([...host.tools.snapshot().values()].map((tool) => tool.execute)).toEqual(stock.map((tool) => tool.execute))
+    },
+  )
 
   test.each([
-    { label: "enabled", preview: true, config: { monitor: { enabled: true } }, active: ["monitor_list", "monitor_output", "monitor_start", "monitor_stop"] },
+    {
+      label: "enabled",
+      preview: true,
+      config: { monitor: { enabled: true } },
+      active: ["monitor_list", "monitor_output", "monitor_start", "monitor_stop"],
+    },
     { label: "disabled", preview: true, config: { monitor: { enabled: false } }, active: [] },
     { label: "missing", preview: true, config: {}, active: [] },
     { label: "invalid", preview: true, config: { monitor: { enabled: "yes" } }, active: [] },
@@ -588,27 +969,30 @@ describe("OpenCode 2 preview tool hook", () => {
       active: ["monitor_list", "monitor_output", "monitor_stop"],
     },
     { label: "preview off", preview: false, config: { monitor: { enabled: true } }, active: [] },
-  ])("registers monitor tools only while the preview and monitor.enabled are active: $label", async ({ preview, config, active }) => {
-    // given
-    const fixture = project()
-    writeFileSync(fixture.configFile, JSON.stringify({ "[opencode]": config }))
-    const host = createHost(fixture.directory)
+  ])(
+    "registers monitor tools only while the preview and monitor.enabled are active: $label",
+    async ({ preview, config, active }) => {
+      // given
+      const fixture = project()
+      writeFileSync(fixture.configFile, JSON.stringify({ "[opencode]": config }))
+      const host = createHost(fixture.directory)
 
-    // when
-    const cleanup = await opencodeV2Server.setup({ ...host.ctx, options: { experimentalV2: preview } })
-    try {
-      // then
-      const names = [...host.tools.snapshot().keys()].filter((name) => name.startsWith("monitor_"))
-      expect(names.sort()).toEqual([...active].sort())
-      if (preview && config.monitor?.enabled === true) {
-        const list = host.tools.snapshot().get("monitor_list")
-        expect(list).toBeDefined()
+      // when
+      const cleanup = await opencodeV2Server.setup({ ...host.ctx, options: { experimentalV2: preview } })
+      try {
+        // then
+        const names = [...host.tools.snapshot().keys()].filter((name) => name.startsWith("monitor_"))
+        expect(names.sort()).toEqual([...active].sort())
+        if (preview && config.monitor?.enabled === true) {
+          const list = host.tools.snapshot().get("monitor_list")
+          expect(list).toBeDefined()
+        }
+      } finally {
+        await cleanup?.()
       }
-    } finally {
-      await cleanup?.()
-    }
-    expect([...host.tools.snapshot().keys()].filter((name) => name.startsWith("monitor_"))).toEqual([])
-  })
+      expect([...host.tools.snapshot().keys()].filter((name) => name.startsWith("monitor_"))).toEqual([])
+    },
+  )
 
   test.each([
     { label: "enabled", experimentalV2: true, disabledHooks: [], active: true },
@@ -617,26 +1001,29 @@ describe("OpenCode 2 preview tool hook", () => {
     { label: "invalid config", experimentalV2: true, disabledHooks: "json-error-recovery", active: false },
     { label: "preview off", experimentalV2: false, disabledHooks: [], active: false },
     { label: "preview unset", experimentalV2: undefined, disabledHooks: [], active: false },
-  ])("delivers the JSON recovery reminder only while active: $label", async ({ experimentalV2, disabledHooks, active }) => {
-    // given
-    const fixture = project()
-    writeFileSync(fixture.configFile, JSON.stringify({ "[opencode]": { disabled_hooks: disabledHooks } }))
-    const host = createHost(fixture.directory)
-    const text = "Invalid JSON"
+  ])(
+    "delivers the JSON recovery reminder only while active: $label",
+    async ({ experimentalV2, disabledHooks, active }) => {
+      // given
+      const fixture = project()
+      writeFileSync(fixture.configFile, JSON.stringify({ "[opencode]": { disabled_hooks: disabledHooks } }))
+      const host = createHost(fixture.directory)
+      const text = "Invalid JSON"
 
-    // when
-    const options = experimentalV2 === undefined ? {} : { experimentalV2 }
-    const cleanup = await opencodeV2Server.setup({ ...host.ctx, options })
-    try {
-      // then
-      expect(await host.finishTool(text)).toEqual([
-        { type: "text", text: active ? `${text}\n${JSON_ERROR_REMINDER}` : text },
-      ])
-    } finally {
-      await cleanup?.()
-    }
-    expect(await host.finishTool(text)).toEqual([{ type: "text", text }])
-  })
+      // when
+      const options = experimentalV2 === undefined ? {} : { experimentalV2 }
+      const cleanup = await opencodeV2Server.setup({ ...host.ctx, options })
+      try {
+        // then
+        expect(await host.finishTool(text)).toEqual([
+          { type: "text", text: active ? `${text}\n${JSON_ERROR_REMINDER}` : text },
+        ])
+      } finally {
+        await cleanup?.()
+      }
+      expect(await host.finishTool(text)).toEqual([{ type: "text", text }])
+    },
+  )
 
   test("keeps the roster but does not register JSON recovery for a model catalog cycle", async () => {
     // given
@@ -703,19 +1090,21 @@ describe("OpenCode 2 preview tool hook", () => {
     let toolHooks = 0
 
     // when
-    const setup = Promise.resolve(opencodeV2Server.setup({
-      ...host.ctx,
-      mcp: {
-        ...host.ctx.mcp,
-        async transform() {
-          toolTransforms = host.tools.registeredTransforms()
-          toolHooks = host.tools.registered("execute.after")
-          const first = (await host.finishTool(text, "grep"))?.[0]
-          shortened = typeof first === "object" && first.type === "text" && first.text.length < text.length
-          throw failure
+    const setup = Promise.resolve(
+      opencodeV2Server.setup({
+        ...host.ctx,
+        mcp: {
+          ...host.ctx.mcp,
+          async transform() {
+            toolTransforms = host.tools.registeredTransforms()
+            toolHooks = host.tools.registered("execute.after")
+            const first = (await host.finishTool(text, "grep"))?.[0]
+            shortened = typeof first === "object" && first.type === "text" && first.text.length < text.length
+            throw failure
+          },
         },
-      },
-    }))
+      }),
+    )
 
     // then
     await expect(setup).rejects.toBe(failure)

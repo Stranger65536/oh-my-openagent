@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, onTestFinished, test } from "bun:test"
+import { clearPluginComponentsCache } from "@oh-my-opencode/claude-code-compat-core/claude-code-plugin-loader"
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import http from "node:http"
 import { once } from "node:events"
@@ -9,9 +10,15 @@ import type { SessionCompaction, SessionContext, SessionIdle, SessionPrompt } fr
 import { CallID, Error as ToolError, type Result, type ToolHooks } from "@opencode/plugin/promise/tool"
 import { unsafeTestValue } from "../../../../test-support/unsafe-test-value"
 import type { OhMyOpenCodeConfig } from "../config"
-import { clearClaudeHooksConfigCache } from "../hooks/claude-code-hooks/config"
+import {
+  clearClaudeHooksConfigCache,
+  loadClaudeHooksConfig,
+  resetPluginHooksState,
+  setPluginHooksConfigs,
+} from "../hooks/claude-code-hooks/config"
 import { clearPluginExtendedConfigCache } from "../hooks/claude-code-hooks/config-loader"
 import { clearAllStopHookActive, getStopHookActive } from "../hooks/claude-code-hooks/stop"
+import { clearConfigLoadErrors, getConfigLoadErrors } from "../shared/config-errors"
 import { registerClaudeCodeHooks } from "./claude-code-hooks"
 import { CLAUDE_HOOK_CONTEXT_KEY } from "./claude-code-hooks-config"
 import { createEventBusTestHost } from "./event-bus-test-host"
@@ -26,19 +33,32 @@ type SessionInfo = Awaited<ReturnType<Plugin.Context["session"]["get"]>>
 type ContextMessage = SessionContext["messages"][number]
 type BeforeEvent = ToolHooks["execute.before"]
 type AfterEvent = ToolHooks["execute.after"]
-type LoggedHook = { readonly mode: string; readonly stdin: Record<string, unknown>; readonly args: string[] }
+type LoggedHook = {
+  readonly mode: string
+  readonly stdin: Record<string, unknown>
+  readonly args: string[]
+  readonly pluginRoot: string | null
+}
 
-const ENV_KEYS = ["CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME", "OPENCODE_CONFIG_DIR"] as const
+const ENV_KEYS = [
+  "CLAUDE_CONFIG_DIR",
+  "CLAUDE_PLUGINS_HOME",
+  "CLAUDE_SETTINGS_PATH",
+  "XDG_CONFIG_HOME",
+  "OPENCODE_CONFIG_DIR",
+] as const
 const HOOK_SCRIPT = `import fs from "node:fs"
 const [mode, logFile, ...rest] = process.argv.slice(2)
 let input = ""
 for await (const chunk of process.stdin) input += chunk
 const stdin = input ? JSON.parse(input) : null
-fs.appendFileSync(logFile, JSON.stringify({ mode, stdin, args: rest }) + "\\n")
+fs.appendFileSync(logFile, JSON.stringify({ mode, stdin, args: rest, pluginRoot: process.env.CLAUDE_PLUGIN_ROOT ?? null }) + "\\n")
 const out = (value) => process.stdout.write(value)
 const err = (value) => process.stderr.write(value)
 switch (mode) {
   case "prompt-context": out(rest[0] ?? "PROMPT_CONTEXT"); break
+  case "plugin-prompt": out(rest[0] ?? "PLUGIN_PROMPT_CONTEXT"); break
+  case "pretool-log": break
   case "prompt-block": out(JSON.stringify({ decision: "block", reason: rest[0] ?? "blocked by prompt hook" })); process.exit(2)
   case "pretool-deny": err(rest[0] ?? "denied by pre hook"); process.exit(2)
   case "pretool-ask": err(rest[0] ?? "ask by pre hook"); process.exit(1)
@@ -63,6 +83,9 @@ beforeEach(() => {
   envSnapshot = Object.fromEntries(ENV_KEYS.map((key) => [key, process.env[key]]))
   clearClaudeHooksConfigCache()
   clearPluginExtendedConfigCache()
+  clearPluginComponentsCache()
+  resetPluginHooksState()
+  clearConfigLoadErrors()
   clearAllStopHookActive()
 })
 
@@ -74,6 +97,9 @@ afterEach(() => {
   }
   clearClaudeHooksConfigCache()
   clearPluginExtendedConfigCache()
+  clearPluginComponentsCache()
+  resetPluginHooksState()
+  clearConfigLoadErrors()
   clearAllStopHookActive()
 })
 
@@ -110,6 +136,9 @@ function createFixture(
   const root = mkdtempSync(join(tmpdir(), "omo-v2-claude-hooks-"))
   const project = join(root, "project")
   const claudeDir = join(root, "claude")
+  const pluginsHome = join(root, "claude-plugins")
+  const pluginSettingsPath = join(root, "plugin-settings.json")
+  const pluginDir = join(pluginsHome, "qa-plugin")
   const xdgConfig = join(root, "xdg-config")
   const logFile = join(root, "hook-log.jsonl")
   const script = join(root, "fixture-hook.mjs")
@@ -117,10 +146,13 @@ function createFixture(
   mkdirSync(join(project, ".omo"), { recursive: true })
   mkdirSync(join(project, ".opencode"), { recursive: true })
   mkdirSync(claudeDir, { recursive: true })
+  mkdirSync(pluginsHome, { recursive: true })
   mkdirSync(xdgConfig, { recursive: true })
   writeFileSync(logFile, "")
   writeFileSync(script, HOOK_SCRIPT)
   process.env.CLAUDE_CONFIG_DIR = claudeDir
+  process.env.CLAUDE_PLUGINS_HOME = pluginsHome
+  process.env.CLAUDE_SETTINGS_PATH = pluginSettingsPath
   process.env.XDG_CONFIG_HOME = xdgConfig
   delete process.env.OPENCODE_CONFIG_DIR
 
@@ -211,6 +243,54 @@ function createFixture(
     writeJson(file, { disabledHooks })
   }
 
+  function setOmoConfig(config: Record<string, unknown>) {
+    writeJson(join(project, ".omo", "omo.json"), { "[opencode]": config })
+  }
+
+  function setEnabledPlugins(enabledPlugins: Record<string, boolean>) {
+    writeJson(pluginSettingsPath, { enabledPlugins })
+  }
+
+  function writePluginHooks(marker: string) {
+    const command = [
+      quote(process.execPath),
+      quote("${CLAUDE_PLUGIN_ROOT}/plugin-hook.mjs"),
+      "plugin-prompt",
+      quote(logFile),
+      quote(marker),
+    ].join(" ")
+    writeJson(join(pluginDir, "hooks", "hooks.json"), {
+      hooks: {
+        UserPromptSubmit: [{ matcher: "*", hooks: [{ type: "command", command }] }],
+      },
+    })
+  }
+
+  function installPlugin(options: { marker?: string } = {}) {
+    mkdirSync(join(pluginDir, ".claude-plugin"), { recursive: true })
+    mkdirSync(join(pluginDir, "hooks"), { recursive: true })
+    writeJson(join(pluginDir, ".claude-plugin", "plugin.json"), { name: "qa-plugin", version: "1.0.0" })
+    writeFileSync(join(pluginDir, "plugin-hook.mjs"), HOOK_SCRIPT)
+    writePluginHooks(options.marker ?? "PLUGIN_CONTEXT")
+    writeJson(join(pluginsHome, "installed_plugins.json"), [
+      {
+        name: "qa-plugin",
+        marketplace: "local",
+        scope: "user",
+        version: "1.0.0",
+        installPath: pluginDir,
+        lastUpdated: "2026-12-17T00:00:00.000Z",
+      },
+    ])
+  }
+
+  function writeBrokenInstalledPlugins() {
+    writeJson(join(pluginsHome, "installed_plugins.json"), {
+      version: 2,
+      plugins: { "qa-plugin@local": ["broken-installation"] },
+    })
+  }
+
   function logs(mode?: string): LoggedHook[] {
     const entries = readFileSync(logFile, "utf8")
       .split(/\r?\n/)
@@ -227,6 +307,8 @@ function createFixture(
     root,
     project,
     claudeDir,
+    pluginsHome,
+    pluginDir,
     xdgConfig,
     logFile,
     script,
@@ -239,6 +321,11 @@ function createFixture(
     start,
     setHooks,
     setDisabledHooks,
+    setOmoConfig,
+    setEnabledPlugins,
+    writePluginHooks,
+    installPlugin,
+    writeBrokenInstalledPlugins,
     logs,
     clearLog,
   }
@@ -519,6 +606,259 @@ describe("OpenCode 2 Claude Code hooks gating and configuration", () => {
     expect(before.input).toEqual({ path: "a.txt" })
     expect(JSON.stringify(compaction.system)).toBe(systemBefore)
     expect(fixture.syntheticCalls).toEqual([])
+  })
+})
+
+describe("OpenCode 2 Claude Code plugin hooks", () => {
+  test("#given installed plugin hooks config #when prompt runs #then plugin hooks merge after settings with CLAUDE_PLUGIN_ROOT", async () => {
+    // given
+    const fixture = createFixture()
+    fixture.setHooks("project", {
+      UserPromptSubmit: [commandMatcher(fixture, "*", "prompt-context", "SETTINGS_MARKER")],
+    })
+    fixture.installPlugin({ marker: "PLUGIN_MARKER" })
+    await fixture.start()
+    const event = promptEvent("ses_plugin_merge", "hello plugin")
+
+    // when
+    await fixture.sessions.dispatch("prompt", event)
+
+    // then
+    expect(fixture.logs().map((entry) => entry.args[0])).toEqual(["SETTINGS_MARKER", "PLUGIN_MARKER"])
+    const pluginEntry = fixture.logs("plugin-prompt")[0]
+    expect(pluginEntry?.pluginRoot).toBe(fixture.pluginDir)
+    expect(pluginEntry?.stdin).toMatchObject({
+      hook_event_name: "UserPromptSubmit",
+      cwd: fixture.project,
+      prompt: "hello plugin",
+      hook_source: "opencode-plugin",
+    })
+    const metadata = event.metadata?.[CLAUDE_HOOK_CONTEXT_KEY] as { content?: string } | undefined
+    expect(metadata?.content).toContain("SETTINGS_MARKER")
+    expect(metadata?.content).toContain("PLUGIN_MARKER")
+    expect(metadata?.content?.indexOf("SETTINGS_MARKER")).toBeLessThan(
+      metadata?.content?.indexOf("PLUGIN_MARKER") ?? -1,
+    )
+  })
+
+  test("#given claude_code.plugins false #when prompt runs #then plugin hooks are skipped while settings hooks run", async () => {
+    // given
+    const fixture = createFixture()
+    fixture.setHooks("project", {
+      UserPromptSubmit: [commandMatcher(fixture, "*", "prompt-context", "SETTINGS_ONLY")],
+    })
+    fixture.installPlugin({ marker: "PLUGIN_SKIPPED" })
+    await fixture.start({ claude_code: { plugins: false } })
+
+    // when
+    await fixture.sessions.dispatch("prompt", promptEvent("ses_plugin_off", "hello"))
+
+    // then
+    expect(fixture.logs().map((entry) => entry.args[0])).toEqual(["SETTINGS_ONLY"])
+  })
+
+  test("#given plugins_override disables or enables a plugin #when prompt runs #then override wins over Claude enabledPlugins", async () => {
+    // given
+    const disabled = createFixture()
+    disabled.setHooks("project", {
+      UserPromptSubmit: [commandMatcher(disabled, "*", "prompt-context", "SETTINGS_OVERRIDE_OFF")],
+    })
+    disabled.installPlugin({ marker: "PLUGIN_OVERRIDE_OFF" })
+    await disabled.start({ claude_code: { plugins_override: { "qa-plugin@local": false } } })
+
+    // when
+    await disabled.sessions.dispatch("prompt", promptEvent("ses_override_off", "hello"))
+
+    // then
+    expect(disabled.logs().map((entry) => entry.args[0])).toEqual(["SETTINGS_OVERRIDE_OFF"])
+
+    // given settings disable the plugin but config override enables it
+    const enabled = createFixture()
+    enabled.setHooks("project", {
+      UserPromptSubmit: [commandMatcher(enabled, "*", "prompt-context", "SETTINGS_OVERRIDE_ON")],
+    })
+    enabled.installPlugin({ marker: "PLUGIN_OVERRIDE_ON" })
+    enabled.setEnabledPlugins({ "qa-plugin@local": false })
+    await enabled.start({ claude_code: { plugins_override: { "qa-plugin@local": true } } })
+
+    // when
+    await enabled.sessions.dispatch("prompt", promptEvent("ses_override_on", "hello"))
+
+    // then
+    expect(enabled.logs().map((entry) => entry.args[0])).toEqual(["SETTINGS_OVERRIDE_ON", "PLUGIN_OVERRIDE_ON"])
+  })
+
+  test("#given cached plugin hooks #when plugin hooks file changes and config.updated fires #then refreshed plugin hooks run", async () => {
+    // given
+    const fixture = createFixture()
+    fixture.setHooks("project", {
+      UserPromptSubmit: [commandMatcher(fixture, "*", "prompt-context", "SETTINGS_REFRESH")],
+    })
+    fixture.installPlugin({ marker: "PLUGIN_A" })
+    await fixture.start()
+    await fixture.sessions.dispatch("prompt", promptEvent("ses_plugin_refresh", "one"))
+
+    // when the plugin file changes inside the cache TTL
+    fixture.writePluginHooks("PLUGIN_B")
+    await fixture.sessions.dispatch("prompt", promptEvent("ses_plugin_refresh", "two"))
+
+    // then cached plugin hooks still run
+    expect(fixture.logs("plugin-prompt").map((entry) => entry.args[0])).toEqual(["PLUGIN_A", "PLUGIN_A"])
+
+    // when config.updated clears the caches
+    await fixture.bus.emit({ type: "config.updated", data: {} })
+    await fixture.sessions.dispatch("prompt", promptEvent("ses_plugin_refresh", "three"))
+
+    // then refreshed plugin hooks run
+    expect(fixture.logs("plugin-prompt").map((entry) => entry.args[0])).toEqual(["PLUGIN_A", "PLUGIN_A", "PLUGIN_B"])
+  })
+
+  test("#given plugin hooks loaded #when config.updated turns plugins off in live config #then plugin hooks are cleared", async () => {
+    // given
+    const fixture = createFixture()
+    fixture.setHooks("project", {
+      UserPromptSubmit: [commandMatcher(fixture, "*", "prompt-context", "SETTINGS_LIVE")],
+    })
+    fixture.installPlugin({ marker: "PLUGIN_LIVE" })
+    fixture.setOmoConfig({})
+    await fixture.start()
+    await fixture.sessions.dispatch("prompt", promptEvent("ses_live_config", "one"))
+    expect(fixture.logs().map((entry) => entry.args[0])).toEqual(["SETTINGS_LIVE", "PLUGIN_LIVE"])
+
+    // when
+    fixture.setOmoConfig({ claude_code: { plugins: false } })
+    await fixture.bus.emit({ type: "config.updated", data: {} })
+    fixture.clearLog()
+    await fixture.sessions.dispatch("prompt", promptEvent("ses_live_config", "two"))
+
+    // then
+    expect(fixture.logs().map((entry) => entry.args[0])).toEqual(["SETTINGS_LIVE"])
+  })
+
+  test("#given plugin loading fails #when hooks run and config.updated retries #then failure is contained and later plugin hooks load", async () => {
+    // given
+    const fixture = createFixture()
+    fixture.setHooks("project", {
+      UserPromptSubmit: [commandMatcher(fixture, "*", "prompt-context", "SETTINGS_RETRY")],
+    })
+    fixture.writeBrokenInstalledPlugins()
+    await fixture.start()
+    await fixture.sessions.dispatch("prompt", promptEvent("ses_plugin_retry", "one"))
+
+    // then the failure is contained and recorded for retry
+    expect(fixture.logs().map((entry) => entry.args[0])).toEqual(["SETTINGS_RETRY"])
+    expect(getConfigLoadErrors().some((error) => error.path === "plugin-loading" && error.error.length > 0)).toBe(true)
+
+    // when the plugin fixture is fixed and config.updated retries
+    fixture.installPlugin({ marker: "PLUGIN_RETRY_OK" })
+    await fixture.bus.emit({ type: "config.updated", data: {} })
+    fixture.clearLog()
+    await fixture.sessions.dispatch("prompt", promptEvent("ses_plugin_retry", "two"))
+
+    // then plugin hooks load on retry
+    expect(fixture.logs().map((entry) => entry.args[0])).toEqual(["SETTINGS_RETRY", "PLUGIN_RETRY_OK"])
+  })
+
+  test("#given plugin hooks loaded #when cleanup runs #then plugin hook state is reset", async () => {
+    // given
+    const fixture = createFixture()
+    fixture.setHooks("project", {
+      UserPromptSubmit: [commandMatcher(fixture, "*", "prompt-context", "SETTINGS_CLEANUP")],
+    })
+    fixture.installPlugin({ marker: "PLUGIN_CLEANUP" })
+    const cleanup = await fixture.start()
+    const withPlugin = await loadClaudeHooksConfig(undefined, fixture.project)
+
+    // when
+    await cleanup?.()
+
+    // then
+    expect(withPlugin?.UserPromptSubmit).toHaveLength(2)
+    const afterCleanup = await loadClaudeHooksConfig(undefined, fixture.project)
+    expect(afterCleanup?.UserPromptSubmit).toHaveLength(1)
+  })
+
+  test("#given another location has plugin hooks #when one location cleans up #then other location plugin hooks remain", async () => {
+    // given
+    const fixture = createFixture()
+    fixture.installPlugin({ marker: "PLUGIN_OWN_LOCATION" })
+    const cleanup = await fixture.start()
+    const otherDirectory = join(fixture.root, "other-location")
+    mkdirSync(otherDirectory, { recursive: true })
+    setPluginHooksConfigs(otherDirectory, [
+      {
+        hooks: {
+          UserPromptSubmit: [{ matcher: "*", hooks: [{ type: "command", command: "echo OTHER_LOCATION" }] }],
+        },
+      },
+    ])
+
+    // when
+    await cleanup?.()
+
+    // then
+    const ownAfterCleanup = await loadClaudeHooksConfig(undefined, fixture.project)
+    expect(ownAfterCleanup).toBeNull()
+    const otherAfterCleanup = await loadClaudeHooksConfig(undefined, otherDirectory)
+    expect(otherAfterCleanup?.UserPromptSubmit).toHaveLength(1)
+    expect(otherAfterCleanup?.UserPromptSubmit?.[0]?.hooks?.[0]).toMatchObject({
+      type: "command",
+      command: "echo OTHER_LOCATION",
+    })
+  })
+})
+
+describe("OpenCode 2 Claude Code PreToolUse cwd", () => {
+  test("#given boulder work tracks the session worktree #when shell runs without explicit cwd #then PreToolUse gets the tracked worktree", async () => {
+    // given
+    const fixture = createFixture()
+    fixture.setHooks("project", {
+      PreToolUse: [commandMatcher(fixture, "*", "pretool-log")],
+    })
+    await fixture.start()
+    const trackedWorktree = join(fixture.root, "tracked-worktree")
+    const explicitCwd = join(fixture.root, "explicit-cwd")
+    mkdirSync(trackedWorktree, { recursive: true })
+    mkdirSync(explicitCwd, { recursive: true })
+    const state = {
+      schema_version: 2,
+      active_plan: ".omo/plans/plan.md",
+      plan_name: "plan",
+      status: "active",
+      started_at: "2026-12-17T00:00:00.000Z",
+      session_ids: ["opencode:ses_tool"],
+      worktree_path: trackedWorktree,
+    }
+    writeJson(join(fixture.project, ".omo", "boulder.json"), state)
+
+    // when
+    await fixture.tools.dispatch("execute.before", beforeEvent("call_tracked", "shell", { command: "pwd" }))
+    await fixture.tools.dispatch(
+      "execute.before",
+      beforeEvent("call_explicit", "shell", { command: "pwd", cwd: explicitCwd }),
+    )
+    await fixture.tools.dispatch(
+      "execute.before",
+      beforeEvent("call_workdir", "shell", { command: "pwd", workdir: explicitCwd }),
+    )
+    await fixture.tools.dispatch("execute.before", beforeEvent("call_read", "read", { path: "a.txt" }))
+
+    // then
+    const cwdByCall = Object.fromEntries(
+      fixture.logs("pretool-log").map((entry) => [entry.stdin.tool_use_id, entry.stdin.cwd]),
+    )
+    expect(cwdByCall.call_tracked).toBe(trackedWorktree)
+    expect(cwdByCall.call_explicit).toBe(explicitCwd)
+    expect(cwdByCall.call_workdir).toBe(explicitCwd)
+    expect(cwdByCall.call_read).toBe(fixture.project)
+
+    // when the tracked worktree path is blank
+    writeJson(join(fixture.project, ".omo", "boulder.json"), { ...state, worktree_path: "   " })
+    await fixture.tools.dispatch("execute.before", beforeEvent("call_blank", "shell", { command: "pwd" }))
+
+    // then it falls back to the location directory
+    const blankEntry = fixture.logs("pretool-log").find((entry) => entry.stdin.tool_use_id === "call_blank")
+    expect(blankEntry?.stdin.cwd).toBe(fixture.project)
   })
 })
 
