@@ -33,6 +33,7 @@ export function createSidePickerCommand(
   { client: { session }, keymap, ui }: Context,
   signal: AbortSignal,
   beginPicker: BeginPicker,
+  onPickerOpen?: () => void,
 ): KeymapCommand {
   const currentSession = () => {
     const route = ui.router.current()
@@ -44,11 +45,13 @@ export function createSidePickerCommand(
     id: "omo.sides",
     title: "Open a retained OmO side session",
     palette: true,
-    bind: false,
+    // xterm encodes Ctrl+/ as 0x1f, which OpenTUI reports as ctrl+_; keep all three aliases.
+    bind: "ctrl+/,ctrl+_,ctrl+7",
     slash: { name: "omo-sides" },
     enabled: () => currentSession() !== undefined,
     run: (_input, event) => {
       if (event && keymap.mode.current() !== "base") return false
+      onPickerOpen?.()
       return pick()
     },
   }

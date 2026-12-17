@@ -213,7 +213,7 @@ export async function registerGoalContinuation(
       const sessionID = String(event.sessionID)
       if (deletedSessions.has(sessionID) || !isLiteralStopContinuation(event.prompt.text)) return
       try {
-        controller.clearGoal(sessionID)
+        if (controller.getGoal(sessionID) !== null) controller.clearGoal(sessionID)
         if (controller.getGoal(sessionID) === null) {
           rememberHandledStop(sessionID, String(event.messageID))
           log(`[opencode-v2] ${HOOK_NAME} cleared goal after literal stop-continuation prompt`, { sessionID })

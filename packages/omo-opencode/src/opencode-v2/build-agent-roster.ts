@@ -1,13 +1,14 @@
-import type { AgentConfig } from "@opencode-ai/sdk"
-import { Agent, Model, Provider, type Plugin } from "@opencode/plugin"
+import { Model, Provider, type Plugin } from "@opencode/plugin"
 import { createBuiltinAgents } from "../agents/builtin-agents"
 import { createSisyphusJuniorAgentWithOverrides } from "../agents/sisyphus-junior"
 import type { OhMyOpenCodeConfig } from "../config"
+import { createProtectedAgentNameSet } from "../plugin-handlers/agent-override-protection"
 import { buildPlanDemoteConfig } from "../plugin-handlers/plan-model-inheritance"
 import { buildPrometheusAgentConfig } from "../plugin-handlers/prometheus-agent-config-builder"
 import { migrateDisabledAgents } from "../shared/disabled-agents"
 import { isProviderDisabled } from "../shared/disabled-providers"
 import { log } from "../shared/logger"
+import { resolveCustomAgents } from "./custom-agent-sources"
 import {
   hiddenBuildContribution,
   nativePlanConfig,
@@ -17,7 +18,7 @@ import {
   resolvePlanModel,
   type Contribution,
 } from "./native-agent-roster"
-import { applyAgentPermissions } from "./roster-permissions"
+import { contribution } from "./roster-contribution"
 
 export async function buildAgentRoster(
   ctx: Plugin.Context,
@@ -106,10 +107,17 @@ export async function buildAgentRoster(
     buildContribution = hiddenBuildContribution(nativeBuild)
   }
 
+  const customAgents = await resolveCustomAgents({
+    config,
+    directory,
+    protectedAgentNames: createProtectedAgentNameSet([...Object.keys(agents), "build", "plan"]),
+    disabledAgentNames: new Set(disabled.map((name) => name.toLowerCase())),
+  })
+  const rosterAgents = { ...agents, ...customAgents }
   let sisyphusRegistered = false
   let prometheusRegistered = false
-  const contributions = Object.entries(agents).flatMap(([id, agent]) => {
-    if (agent.disable) return []
+  const contributions = Object.entries(rosterAgents).flatMap(([id, agent]) => {
+    if (!agent || agent.disable) return []
     const selection = agent.model ?? defaultModel
     // V2 would substitute a different model if the selected one disappears.
     const model = enabled.find((candidate) => `${candidate.providerID}/${candidate.id}` === selection)
@@ -146,36 +154,4 @@ export async function buildAgentRoster(
     if (buildContribution) contributions.push(buildContribution)
   }
   return contributions
-}
-
-function contribution(
-  id: string,
-  config: AgentConfig,
-  model: Model.Ref,
-  disabledTools: string[],
-  prometheusMdOnlyGuardActive: boolean,
-): Contribution {
-  return (editor) => {
-    const existed = editor.get(id) !== undefined
-    const hostRules = editor.get("build")?.permissions
-    editor.update(id, (agent) => {
-      agent.name = Agent.Name.make(id)
-      if (!existed) agent.mode = config.mode ?? "subagent"
-      agent.model = model
-      agent.description = config.description
-      agent.system = config.prompt
-      agent.color = config.color
-      agent.steps = config.maxSteps
-      if (config.temperature !== undefined) agent.request.body.temperature = config.temperature
-      if (config.top_p !== undefined) agent.request.body.top_p = config.top_p
-      applyAgentPermissions(
-        agent.permissions,
-        id,
-        config,
-        disabledTools,
-        existed ? undefined : hostRules,
-        prometheusMdOnlyGuardActive,
-      )
-    })
-  }
 }

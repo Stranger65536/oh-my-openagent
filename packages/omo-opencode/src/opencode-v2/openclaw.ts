@@ -6,17 +6,17 @@ import type { OhMyOpenCodeConfig } from "../config"
 import { errorMessage } from "../shared/error-type"
 import { log } from "../shared/logger"
 import { rememberBounded } from "./continuation-guards"
+import {
+  eventParentID,
+  eventSessionID,
+  OPENCLAW_EVENT_TYPES,
+  rememberIdleSignal,
+  type IdleSignal,
+} from "./openclaw-events"
+import { sideParentID } from "./tui-side-session"
 
 const MAX_TRACKED_SESSIONS = 256
-// Stock 2.5.1 emits no session.created for API sessions and no session.idle/status; execution.succeeded maps to session.idle.
-const OPENCLAW_EVENT_TYPES = [
-  "session.created",
-  "session.deleted",
-  "session.idle",
-  "session.execution.started",
-  "session.execution.succeeded",
-] as const
-type IdleSignal = "event" | "execution"
+const activeEnabledRegistrations = new Set<symbol>()
 
 export type OpenClawRegistrationDeps = {
   readonly initializeOpenClaw?: (config: OpenClawConfig) => Promise<void>
@@ -25,35 +25,13 @@ export type OpenClawRegistrationDeps = {
   readonly getTmuxSession?: () => string | undefined
   readonly log?: (message: string, data?: Record<string, unknown>) => void
 }
-
-function eventField(event: { data?: unknown }, field: string): unknown {
-  if (!event.data || typeof event.data !== "object") return undefined
-  return (event.data as Record<string, unknown>)[field]
-}
-
-function eventSessionID(event: { data?: unknown }): string | undefined {
-  const value = eventField(event, "sessionID")
-  return typeof value === "string" && value.length > 0 ? value : undefined
-}
-
-function eventParentID(event: { data?: unknown }): string | undefined {
-  const value = eventField(event, "parentID")
-  return typeof value === "string" && value.length > 0 ? value : undefined
-}
-function rememberIdleSignal(map: Map<string, IdleSignal>, sessionID: string, signal: IdleSignal): void {
-  map.delete(sessionID)
-  map.set(sessionID, signal)
-  if (map.size <= MAX_TRACKED_SESSIONS) return
-  const oldest = map.keys().next().value
-  if (oldest !== undefined) map.delete(oldest)
-}
 export async function registerOpenClaw(
-  ctx: Pick<Plugin.Context, "location" | "event">,
+  ctx: Pick<Plugin.Context, "location" | "event" | "session">,
   config: OhMyOpenCodeConfig | undefined,
   depsOverride: OpenClawRegistrationDeps = {},
 ): Promise<Plugin.Cleanup | undefined> {
   const openclawConfig = config?.openclaw
-  if (!openclawConfig?.enabled || ctx.location.workspaceID) return undefined
+  if (!openclawConfig || ctx.location.workspaceID) return undefined
 
   const initialize = depsOverride.initializeOpenClaw ?? initializeOpenClaw
   const dispatchEvent = depsOverride.dispatchOpenClawEvent ?? dispatchOpenClawEvent
@@ -61,22 +39,44 @@ export async function registerOpenClaw(
   const getTmuxPaneId = depsOverride.getTmuxPaneId ?? (() => process.env.TMUX_PANE)
   const getTmuxSession = depsOverride.getTmuxSession ?? (() => getCurrentTmuxSession() ?? undefined)
   const report = depsOverride.log ?? log
+  const logFailure = (message: string, data?: Record<string, unknown>) =>
+    report(`[opencode-v2] openclaw ${message}`, data)
+  const initializeSafely = async (): Promise<void> => {
+    try {
+      await initialize(openclawConfig)
+    } catch (error) {
+      logFailure("reply listener initialization failed", { error: errorMessage(error) })
+    }
+  }
+  if (!openclawConfig.enabled) {
+    // Do not let a disabled location stop the shared listener owned by another active enabled location.
+    if (activeEnabledRegistrations.size === 0) await initializeSafely()
+    return undefined
+  }
+  const registrationToken = Symbol("openclaw-enabled")
+  activeEnabledRegistrations.add(registrationToken)
 
   const stop = new AbortController()
   const deletedSessions = new Set<string>()
+  const sideSessions = new Set<string>()
   const idleSignals = new Map<string, IdleSignal>()
   let active = true
   let disposed = false
   let watching: Promise<void> | undefined
+  await initializeSafely()
 
-  const logFailure = (message: string, data?: Record<string, unknown>) => {
-    report(`[opencode-v2] openclaw ${message}`, data)
-  }
-
-  try {
-    await initialize(openclawConfig)
-  } catch (error) {
-    logFailure("reply listener initialization failed", { error: errorMessage(error) })
+  const isSideSession = async (sessionID: string): Promise<boolean> => {
+    if (sideSessions.has(sessionID)) return true
+    if (typeof ctx.session.get !== "function") return false
+    try {
+      const session = await ctx.session.get({ sessionID })
+      if (!session || session.id !== sessionID || sideParentID(session) === undefined) return false
+      rememberBounded(sideSessions, sessionID, MAX_TRACKED_SESSIONS)
+      return true
+    } catch {
+      // V1 suppresses only positively tracked side sessions; an unreadable session stays dispatchable.
+      return false
+    }
   }
 
   const dispatch = async (sessionID: string, rawEvent: string): Promise<void> => {
@@ -120,6 +120,10 @@ export async function registerOpenClaw(
         }
         const sessionID = eventSessionID(event)
         if (!sessionID) continue
+        if (await isSideSession(sessionID)) {
+          if (event.type === "session.deleted") sideSessions.delete(sessionID)
+          continue
+        }
         if (event.type === "session.created") {
           if (eventParentID(event)) continue
           await dispatch(sessionID, "session.created")
@@ -139,9 +143,7 @@ export async function registerOpenClaw(
           await dispatchIdle(sessionID, "execution")
           continue
         }
-        if (event.type === "session.idle") {
-          await dispatchIdle(sessionID, "event")
-        }
+        if (event.type === "session.idle") await dispatchIdle(sessionID, "event")
       }
     } catch (error) {
       if (active && !stop.signal.aborted) {
@@ -154,8 +156,10 @@ export async function registerOpenClaw(
     if (disposed) return
     disposed = true
     active = false
+    activeEnabledRegistrations.delete(registrationToken)
     stop.abort()
     deletedSessions.clear()
+    sideSessions.clear()
     idleSignals.clear()
     // V1 never stops the user-scoped reply-listener daemon on plugin dispose; another location may share it.
     const results = await Promise.allSettled([watching])

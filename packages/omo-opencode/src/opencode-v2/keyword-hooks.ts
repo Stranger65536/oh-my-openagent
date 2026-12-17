@@ -236,7 +236,12 @@ export async function registerKeywordHooks(
   try {
     registrations.push(await ctx.session.hook("prompt", (event) => {
       const text = event.prompt.text
-      if (!active || skipText(text) || looksLikeSlashCommand(text)) return
+      if (!active || skipText(text)) return
+      if (STOP_CONTINUATION_PATTERN.test(text)) {
+        captures.delete(String(event.sessionID))
+        return
+      }
+      if (looksLikeSlashCommand(text)) return
       const types = matchKeywordDetectors(removeSystemReminders(text), disabled, enabled).map(({ type }) => type)
       if (types.length === 0) return
       event.metadata = {

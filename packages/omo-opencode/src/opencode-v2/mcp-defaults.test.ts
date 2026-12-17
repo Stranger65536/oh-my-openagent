@@ -5,6 +5,7 @@ import { delimiter, dirname, join, resolve } from "node:path"
 import type { Plugin } from "@opencode/plugin"
 import { getAllowedMcpEnvVars, resetAdditionalAllowedMcpEnvVars } from "../features/claude-code-mcp-loader"
 import { createLspMcpConfig } from "../mcp/lsp"
+import { clearConfigLoadErrors, getConfigLoadErrors } from "../shared/config-errors"
 import { registerMcpDefaults, toHostMcpConfig } from "./mcp-defaults"
 import { createMcpTestHost } from "./mcp-test-host"
 import { opencodeV2Server } from "./server-entry"
@@ -19,6 +20,10 @@ function setEnv(key: string, value: string | undefined) {
 function writeJson(file: string, value: unknown) {
   mkdirSync(dirname(file), { recursive: true })
   writeFileSync(file, JSON.stringify(value))
+}
+
+function emptyPluginResult() {
+  return { commands: {}, skills: {}, agents: {}, mcpServers: {}, hooksConfigs: [], plugins: [], errors: [] }
 }
 
 function fixture({
@@ -67,6 +72,7 @@ function fixture({
       },
     },
   } as Plugin.Context
+  const installedPlugins: Array<Record<string, unknown>> = []
 
   return {
     ...host,
@@ -84,15 +90,57 @@ function fixture({
     writeHome(relative: string, content: unknown) {
       writeJson(join(home, relative), content)
     },
+    writeClaudeSettings(settings: unknown) {
+      writeJson(join(home, ".claude", "settings.json"), settings)
+    },
+    installPlugin(
+      options: {
+        name?: string
+        marketplace?: string
+        scope?: "user" | "project" | "local"
+        projectPath?: string
+        mcpServers?: Record<string, unknown>
+      } = {},
+    ) {
+      const name = options.name ?? "qa-plugin"
+      const marketplace = options.marketplace ?? "local"
+      const installPath = join(home, ".claude", "plugins", name)
+      writeJson(join(installPath, ".claude-plugin", "plugin.json"), { name, version: "1.0.0" })
+      writeJson(join(installPath, ".mcp.json"), { mcpServers: options.mcpServers ?? {} })
+      installedPlugins.push({
+        name,
+        marketplace,
+        scope: options.scope ?? "user",
+        version: "1.0.0",
+        installPath,
+        lastUpdated: "2026-12-17T00:00:00.000Z",
+        ...(options.projectPath === undefined ? {} : { projectPath: options.projectPath }),
+      })
+      writeJson(join(home, ".claude", "plugins", "installed_plugins.json"), installedPlugins)
+      return {
+        installPath,
+        writeMcp(mcpServers: Record<string, unknown>) {
+          writeJson(join(installPath, ".mcp.json"), { mcpServers })
+        },
+      }
+    },
     async setup() {
       const saved = {
         HOME: process.env.HOME,
         USERPROFILE: process.env.USERPROFILE,
         CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR,
+        CLAUDE_PLUGINS_HOME: process.env.CLAUDE_PLUGINS_HOME,
+        CLAUDE_SETTINGS_PATH: process.env.CLAUDE_SETTINGS_PATH,
+        OPENCODE_DISABLE_CLAUDE_CODE: process.env.OPENCODE_DISABLE_CLAUDE_CODE,
+        OPENCODE_DISABLE_CLAUDE_CODE_PLUGINS: process.env.OPENCODE_DISABLE_CLAUDE_CODE_PLUGINS,
       }
       process.env.HOME = home
       process.env.USERPROFILE = home
       delete process.env.CLAUDE_CONFIG_DIR
+      delete process.env.CLAUDE_PLUGINS_HOME
+      delete process.env.CLAUDE_SETTINGS_PATH
+      delete process.env.OPENCODE_DISABLE_CLAUDE_CODE
+      delete process.env.OPENCODE_DISABLE_CLAUDE_CODE_PLUGINS
       let cleanup: Awaited<ReturnType<typeof opencodeV2Server.setup>>
       try {
         cleanup = await opencodeV2Server.setup(context)
@@ -100,6 +148,10 @@ function fixture({
         setEnv("HOME", saved.HOME)
         setEnv("USERPROFILE", saved.USERPROFILE)
         setEnv("CLAUDE_CONFIG_DIR", saved.CLAUDE_CONFIG_DIR)
+        setEnv("CLAUDE_PLUGINS_HOME", saved.CLAUDE_PLUGINS_HOME)
+        setEnv("CLAUDE_SETTINGS_PATH", saved.CLAUDE_SETTINGS_PATH)
+        setEnv("OPENCODE_DISABLE_CLAUDE_CODE", saved.OPENCODE_DISABLE_CLAUDE_CODE)
+        setEnv("OPENCODE_DISABLE_CLAUDE_CODE_PLUGINS", saved.OPENCODE_DISABLE_CLAUDE_CODE_PLUGINS)
       }
       let dispose = cleanup
       const stop = async () => {
@@ -512,6 +564,7 @@ test("#given two active registrations #when either one cleans up #then the proce
   const deps = {
     createBuiltinMcps: () => ({}),
     loadMcpConfigs: async () => ({ servers: {}, loadedServers: [] }),
+    loadPluginComponents: async () => emptyPluginResult(),
   }
   const ctxA = { mcp: hostA.mcp, location: { directory: "/a" } } as Pick<Plugin.Context, "mcp" | "location">
   const ctxB = { mcp: hostB.mcp, location: { directory: "/b" } } as Pick<Plugin.Context, "mcp" | "location">
@@ -534,6 +587,7 @@ test("#given a surviving registration #when another setup fails in a loader or t
   const deps = {
     createBuiltinMcps: () => ({}),
     loadMcpConfigs: async () => ({ servers: {}, loadedServers: [] }),
+    loadPluginComponents: async () => emptyPluginResult(),
   }
   const ctxA = { mcp: hostA.mcp, location: { directory: "/a" } } as Pick<Plugin.Context, "mcp" | "location">
   const cleanupA = await registerMcpDefaults(ctxA, { mcp_env_allowlist: ["A_TOKEN"] }, deps)
@@ -598,6 +652,10 @@ test("#given a non-local workspace #when registered #then no MCP transform or lo
         called = true
         return { servers: {}, loadedServers: [] }
       },
+      loadPluginComponents: async () => {
+        called = true
+        return emptyPluginResult()
+      },
     },
   )
 
@@ -612,6 +670,7 @@ test("passes workspace cwd and disabled list to loaders and registers injected r
   const host = createMcpTestHost({ websearch: nativeEnabled })
   let builtinCall: { disabled: string[] | undefined; options: unknown } | undefined
   let loaderCall: { disabled: string[] | undefined; options: unknown } | undefined
+  let pluginOptions: unknown
   const ctx = {
     mcp: host.mcp,
     location: { directory: "/workspace/project" },
@@ -641,11 +700,21 @@ test("passes workspace cwd and disabled list to loaders and registers injected r
         loadedServers: [],
       }
     },
+    loadPluginComponents: async (options) => {
+      pluginOptions = options
+      return {
+        ...emptyPluginResult(),
+        mcpServers: {
+          "qa-plugin:pluginSrv": { type: "remote", url: "http://127.0.0.1:9/plugin", enabled: true },
+        },
+      }
+    },
   })
 
   // then
   expect(builtinCall).toEqual({ disabled: ["grep_app"], options: { cwd: "/workspace/project" } })
   expect(loaderCall).toEqual({ disabled: ["grep_app"], options: { cwd: "/workspace/project" } })
+  expect(pluginOptions).toEqual({ enabledPluginsOverride: undefined, anthropicProvider: undefined })
   expect(host.snapshot()).toEqual({
     websearch: nativeEnabled,
     lsp: {
@@ -656,7 +725,342 @@ test("passes workspace cwd and disabled list to loaders and registers injected r
       environment: { LSP_TOOLS_MCP_CWD: "/workspace/project" },
     },
     claudeSrv: { type: "remote", url: "http://127.0.0.1:9/claude", disabled: false },
+    "qa-plugin:pluginSrv": { type: "remote", url: "http://127.0.0.1:9/plugin", disabled: false },
   })
   await cleanup?.()
   expect(host.snapshot()).toEqual({ websearch: nativeEnabled })
+})
+
+test("imports plugin component MCP servers with path resolution, namespacing and allowlisted env expansion", async () => {
+  // given
+  process.env.CUSTOM_TOKEN = "expanded-token"
+  process.env.OTHER_TOKEN = "other-secret"
+  const host = fixture()
+  const plugin = host.installPlugin({
+    mcpServers: {
+      localSrv: {
+        type: "stdio",
+        command: "${CLAUDE_PLUGIN_ROOT}/bin/server.js",
+        args: ["--config", "${CLAUDE_PLUGIN_ROOT}/mcp.json"],
+        env: { ALLOWED: "${CUSTOM_TOKEN}", BLOCKED: "${OTHER_TOKEN:-fallback}" },
+      },
+      remoteSrv: {
+        type: "http",
+        url: "http://127.0.0.1:9/plugin?key=${CUSTOM_TOKEN}",
+        headers: { Authorization: "Bearer ${CUSTOM_TOKEN}" },
+        oauth: { clientId: "plugin-client", scopes: ["read"] },
+      },
+    },
+  })
+  host.writeUser({ disabled_mcps: allBuiltins, mcp_env_allowlist: ["CUSTOM_TOKEN"] })
+
+  // when
+  await host.setup()
+
+  // then
+  expect(host.snapshot()).toEqual({
+    "qa-plugin:localSrv": {
+      type: "local",
+      command: [`${plugin.installPath}/bin/server.js`, "--config", `${plugin.installPath}/mcp.json`],
+      disabled: false,
+      environment: { ALLOWED: "expanded-token", BLOCKED: "fallback" },
+    },
+    "qa-plugin:remoteSrv": {
+      type: "remote",
+      url: "http://127.0.0.1:9/plugin?key=expanded-token",
+      disabled: false,
+      headers: { Authorization: "Bearer expanded-token" },
+      oauth: { client_id: "plugin-client", scope: "read" },
+    },
+  })
+})
+
+test("skips disabled plugin MCP entries and local-scope entries outside the current cwd", async () => {
+  // given
+  const host = fixture()
+  host.installPlugin({
+    mcpServers: {
+      enabled: { command: "fixture-enabled" },
+      disabledEntry: { command: "fixture-disabled", disabled: true },
+      matchingLocal: { command: "fixture-matching", scope: "local", projectPath: process.cwd() },
+      otherLocal: { command: "fixture-other", scope: "local", projectPath: join(host.home, "other-project") },
+      missingPathLocal: { command: "fixture-missing-path", scope: "local" },
+    },
+  })
+  host.writeUser({ disabled_mcps: allBuiltins })
+
+  // when
+  await host.setup()
+
+  // then
+  expect(host.snapshot()).toEqual({
+    "qa-plugin:enabled": { type: "local", command: ["fixture-enabled"], disabled: false },
+    "qa-plugin:matchingLocal": { type: "local", command: ["fixture-matching"], disabled: false },
+  })
+})
+
+test.each([
+  {
+    label: "plugins false skips plugin loading",
+    config: { claude_code: { plugins: false } },
+    settings: undefined,
+    expected: {},
+  },
+  {
+    label: "Claude settings disable the plugin",
+    config: {},
+    settings: { enabledPlugins: { "qa-plugin@local": false } },
+    expected: {},
+  },
+  {
+    label: "plugins_override false disables the plugin",
+    config: { claude_code: { plugins_override: { "qa-plugin@local": false } } },
+    settings: undefined,
+    expected: {},
+  },
+  {
+    label: "plugins_override true beats Claude settings",
+    config: { claude_code: { plugins_override: { "qa-plugin@local": true } } },
+    settings: { enabledPlugins: { "qa-plugin@local": false } },
+    expected: {
+      "qa-plugin:pluginSrv": { type: "local", command: ["fixture-plugin"], disabled: false },
+    },
+  },
+])("respects plugin gates: $label", async ({ config, settings, expected }) => {
+  // given
+  const host = fixture()
+  host.installPlugin({ mcpServers: { pluginSrv: { command: "fixture-plugin" } } })
+  if (settings) host.writeClaudeSettings(settings)
+  host.write({ ...config, disabled_mcps: allBuiltins })
+
+  // when
+  await host.setup()
+
+  // then
+  expect(host.snapshot()).toEqual(expected)
+})
+
+test("#given plugin config options #when registered #then plugin loader receives them and its servers register", async () => {
+  // given
+  const host = createMcpTestHost()
+  const ctx = { mcp: host.mcp, location: { directory: "/workspace/project" } } as Pick<
+    Plugin.Context,
+    "mcp" | "location"
+  >
+  let received: unknown
+
+  // when
+  const cleanup = await registerMcpDefaults(
+    ctx,
+    { claude_code: { plugins_override: { "qa-plugin@local": true }, anthropic_provider: "custom" } },
+    {
+      createBuiltinMcps: () => ({}),
+      loadMcpConfigs: async () => ({ servers: {}, loadedServers: [] }),
+      loadPluginComponents: async (options) => {
+        received = options
+        return {
+          ...emptyPluginResult(),
+          mcpServers: {
+            "qa-plugin:srv": { type: "remote", url: "http://127.0.0.1:9/plugin", enabled: true },
+          },
+        }
+      },
+    },
+  )
+
+  // then
+  expect(received).toEqual({
+    enabledPluginsOverride: { "qa-plugin@local": true },
+    anthropicProvider: "custom",
+  })
+  expect(host.snapshot()).toEqual({
+    "qa-plugin:srv": { type: "remote", url: "http://127.0.0.1:9/plugin", disabled: false },
+  })
+  await cleanup?.()
+  expect(host.snapshot()).toEqual({})
+})
+
+test("#given claude_code.plugins false #when registered #then plugin loader is skipped", async () => {
+  // given
+  const host = createMcpTestHost()
+  const ctx = { mcp: host.mcp, location: { directory: "/workspace/project" } } as Pick<
+    Plugin.Context,
+    "mcp" | "location"
+  >
+  let calls = 0
+
+  // when
+  const cleanup = await registerMcpDefaults(
+    ctx,
+    { claude_code: { plugins: false } },
+    {
+      createBuiltinMcps: () => ({}),
+      loadMcpConfigs: async () => ({ servers: {}, loadedServers: [] }),
+      loadPluginComponents: async () => {
+        calls += 1
+        return emptyPluginResult()
+      },
+    },
+  )
+
+  // then
+  expect(calls).toBe(0)
+  await cleanup?.()
+})
+
+test("#given plugin loader hangs #when plugin_load_timeout_ms elapses #then failure is contained and other MCP rows register", async () => {
+  // given
+  clearConfigLoadErrors()
+  onTestFinished(clearConfigLoadErrors)
+  const host = createMcpTestHost({ websearch: nativeEnabled })
+  const ctx = { mcp: host.mcp, location: { directory: "/workspace/project" } } as Pick<
+    Plugin.Context,
+    "mcp" | "location"
+  >
+
+  // when
+  const started = Date.now()
+  const cleanup = await registerMcpDefaults(
+    ctx,
+    { experimental: { plugin_load_timeout_ms: 5 } },
+    {
+      createBuiltinMcps: () => ({
+        context7: { type: "remote", url: "http://127.0.0.1:9/context7", enabled: true },
+      }),
+      loadMcpConfigs: async () => ({
+        servers: { claudeSrv: { type: "remote", url: "http://127.0.0.1:9/claude", enabled: true } },
+        loadedServers: [],
+      }),
+      loadPluginComponents: () => new Promise<never>(() => {}),
+    },
+  )
+
+  // then
+  expect(Date.now() - started).toBeLessThan(1000)
+  expect(host.snapshot()).toEqual({
+    websearch: nativeEnabled,
+    context7: { type: "remote", url: "http://127.0.0.1:9/context7", disabled: false },
+    claudeSrv: { type: "remote", url: "http://127.0.0.1:9/claude", disabled: false },
+  })
+  expect(getConfigLoadErrors()).toContainEqual({
+    path: "plugin-loading",
+    error: "Plugin loading timed out after 5ms",
+  })
+  await cleanup?.()
+})
+
+test("#given plugin loader throws a non-Error #when registered #then failure is contained and recorded", async () => {
+  // given
+  clearConfigLoadErrors()
+  onTestFinished(clearConfigLoadErrors)
+  const host = createMcpTestHost()
+  const ctx = { mcp: host.mcp, location: { directory: "/workspace/project" } } as Pick<
+    Plugin.Context,
+    "mcp" | "location"
+  >
+
+  // when
+  const cleanup = await registerMcpDefaults(
+    ctx,
+    {},
+    {
+      createBuiltinMcps: () => ({}),
+      loadMcpConfigs: async () => ({ servers: {}, loadedServers: [] }),
+      loadPluginComponents: async () => {
+        throw "plugin boom"
+      },
+    },
+  )
+
+  // then
+  expect(host.snapshot()).toEqual({})
+  expect(getConfigLoadErrors()).toContainEqual({ path: "plugin-loading", error: "plugin boom" })
+  await cleanup?.()
+})
+
+test("lets plugin component servers override .mcp.json exact keys while host-native rows win over both", async () => {
+  // given
+  const host = fixture({ native: { "qa-plugin:nativeSrv": nativeEnabled } })
+  host.installPlugin({
+    mcpServers: {
+      shared: { type: "http", url: "http://127.0.0.1:9/plugin-shared" },
+      nativeSrv: { type: "http", url: "http://127.0.0.1:9/plugin-native" },
+    },
+  })
+  host.writeProject(".mcp.json", {
+    mcpServers: {
+      "qa-plugin:shared": { type: "http", url: "http://127.0.0.1:9/mcp-json-shared" },
+      "qa-plugin:nativeSrv": { type: "http", url: "http://127.0.0.1:9/mcp-json-native" },
+    },
+  })
+  host.write({ disabled_mcps: ["websearch", "context7", "grep_app", "lsp"] })
+
+  // when
+  await host.setup()
+
+  // then
+  expect(host.snapshot()).toEqual({
+    "qa-plugin:nativeSrv": nativeEnabled,
+    "qa-plugin:shared": { type: "remote", url: "http://127.0.0.1:9/plugin-shared", disabled: false },
+  })
+})
+
+test("keeps plugin component MCP servers when claude_code.mcp is false while skipping .mcp.json", async () => {
+  // given
+  const host = fixture()
+  host.installPlugin({ mcpServers: { pluginSrv: { command: "fixture-plugin" } } })
+  host.writeProject(".mcp.json", { mcpServers: { mcpJsonSrv: { command: "fixture-mcp-json" } } })
+  host.write({ claude_code: { mcp: false }, disabled_mcps: allBuiltins })
+
+  // when
+  await host.setup()
+
+  // then
+  expect(host.snapshot()).toEqual({
+    "qa-plugin:pluginSrv": { type: "local", command: ["fixture-plugin"], disabled: false },
+  })
+})
+
+test("hard-removes namespaced plugin servers and native rows named in disabled_mcps, restoring native rows on cleanup", async () => {
+  // given
+  const host = fixture({ native: { websearch: nativeEnabled, customNative: companion } })
+  host.installPlugin({
+    mcpServers: {
+      removedSrv: { type: "http", url: "http://127.0.0.1:9/removed" },
+      keptSrv: { command: "fixture-kept" },
+    },
+  })
+  host.write({ disabled_mcps: [...allBuiltins, "customNative", "qa-plugin:removedSrv"] })
+
+  // when
+  const stop = await host.setup()
+
+  // then
+  expect(host.snapshot()).toEqual({
+    "qa-plugin:keptSrv": { type: "local", command: ["fixture-kept"], disabled: false },
+  })
+  await stop()
+  expect(host.snapshot()).toEqual({ websearch: nativeEnabled, customNative: companion })
+})
+
+test("picks up changed plugin MCP servers after cleanup and re-setup", async () => {
+  // given
+  const host = fixture()
+  const plugin = host.installPlugin({ mcpServers: { first: { command: "fixture-first" } } })
+  host.write({ disabled_mcps: allBuiltins })
+  const stop = await host.setup()
+  expect(host.snapshot()).toEqual({
+    "qa-plugin:first": { type: "local", command: ["fixture-first"], disabled: false },
+  })
+
+  // when
+  await stop()
+  expect(host.snapshot()).toEqual({})
+  plugin.writeMcp({ second: { command: "fixture-second" } })
+  await host.setup()
+
+  // then
+  expect(host.snapshot()).toEqual({
+    "qa-plugin:second": { type: "local", command: ["fixture-second"], disabled: false },
+  })
 })

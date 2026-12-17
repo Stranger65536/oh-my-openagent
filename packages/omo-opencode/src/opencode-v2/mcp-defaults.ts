@@ -1,3 +1,4 @@
+import { loadAllPluginComponents } from "@oh-my-opencode/claude-code-compat-core/claude-code-plugin-loader"
 import type { Mcp, Plugin } from "@opencode/plugin"
 import type { OhMyOpenCodeConfig } from "../config"
 import {
@@ -6,6 +7,7 @@ import {
   setAdditionalAllowedMcpEnvVars,
 } from "../features/claude-code-mcp-loader"
 import { createBuiltinMcps } from "../mcp"
+import { loadPluginComponentsWithTimeout } from "./plugin-components-loader"
 
 type LegacyOAuthConfig = { clientId?: string; scopes?: string[] }
 type LegacyRemoteConfig = {
@@ -27,6 +29,20 @@ export type LegacyMcpConfig = LegacyRemoteConfig | LegacyLocalConfig
 type McpDefaultsDeps = {
   loadMcpConfigs?: typeof loadMcpConfigs
   createBuiltinMcps?: typeof createBuiltinMcps
+  loadPluginComponents?: typeof loadAllPluginComponents
+}
+
+async function loadPluginMcpServers(
+  config: OhMyOpenCodeConfig,
+  loadComponents: typeof loadAllPluginComponents,
+): Promise<Record<string, LegacyMcpConfig>> {
+  const result = await loadPluginComponentsWithTimeout({
+    config,
+    loader: loadComponents,
+    logLabel: "[opencode-v2] Claude plugin MCP loading failed",
+    clearCache: true,
+  })
+  return result.status === "ok" ? result.components.mcpServers : {}
 }
 
 const activeAllowlists = new Map<symbol, readonly string[]>()
@@ -88,16 +104,22 @@ export async function registerMcpDefaults(
   let registration: Awaited<ReturnType<typeof ctx.mcp.transform>>
   try {
     const builtins = (deps.createBuiltinMcps ?? createBuiltinMcps)(disabledMcps, config, { cwd })
+    // V1 gates only .mcp.json on claude_code.mcp; plugin components follow claude_code.plugins.
     const claudeServers: Record<string, LegacyMcpConfig> =
       config.claude_code?.mcp === false
         ? {}
         : (await (deps.loadMcpConfigs ?? loadMcpConfigs)(disabledMcps, { cwd })).servers
+    const pluginServers = await loadPluginMcpServers(config, deps.loadPluginComponents ?? loadAllPluginComponents)
 
     const additions = new Map<string, Mcp.ServerConfig>()
     for (const [name, server] of Object.entries(builtins)) {
       additions.set(name, toHostMcpConfig(server))
     }
     for (const [name, server] of Object.entries(claudeServers)) {
+      additions.set(name, toHostMcpConfig(server))
+    }
+    // Host-native rows win via missing-only insertion; among additions V1 order applies: builtins < .mcp.json < plugin components.
+    for (const [name, server] of Object.entries(pluginServers)) {
       additions.set(name, toHostMcpConfig(server))
     }
     for (const name of disabledMcps) additions.delete(name)

@@ -38,6 +38,10 @@ export function installHermeticHome(): HermeticHome {
   process.env.XDG_CONFIG_HOME = join(home, ".config")
   delete process.env.OPENCODE_CONFIG_DIR
   delete process.env.CLAUDE_CONFIG_DIR
+  delete process.env.CLAUDE_PLUGINS_HOME
+  delete process.env.CLAUDE_SETTINGS_PATH
+  delete process.env.OPENCODE_DISABLE_CLAUDE_CODE
+  delete process.env.OPENCODE_DISABLE_CLAUDE_CODE_PLUGINS
   installHermeticSecrets()
   installHermeticGitConfig(home)
   // Loaded now, not at teardown: a cold engine import costs about a second under load, which must not come out

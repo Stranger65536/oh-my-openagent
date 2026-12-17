@@ -1,3 +1,4 @@
+import { clearPluginComponentsCache } from "@oh-my-opencode/claude-code-compat-core/claude-code-plugin-loader"
 import type { Plugin } from "@opencode/plugin"
 import type { OhMyOpenCodeConfig } from "../config"
 import { validatePluginConfig } from "../config/validate"
@@ -40,6 +41,7 @@ export async function registerAgents(
       await initialized.promise
       if (stop.signal.aborted) return
       try {
+        if (event.type === "config.updated") clearPluginComponentsCache()
         config = readRosterConfig(ctx.location.directory).config ?? config
         const next = await resolveRoster()
         if (stop.signal.aborted) return

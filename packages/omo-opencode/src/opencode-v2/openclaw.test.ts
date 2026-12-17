@@ -5,19 +5,48 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import * as tmuxModule from "@oh-my-opencode/openclaw-core/tmux"
-import { lookupByMessageId, removeSession } from "@oh-my-opencode/openclaw-core/session-registry"
+import { loadAllMappings, lookupByMessageId, removeSession } from "@oh-my-opencode/openclaw-core/session-registry"
 import type { Plugin } from "@opencode/plugin"
+import { unsafeTestValue } from "../../../../test-support/unsafe-test-value"
 import type { OhMyOpenCodeConfig } from "../config"
 import { createEventBusTestHost } from "./event-bus-test-host"
 import { createMcpTestHost } from "./mcp-test-host"
 import { registerOpenClaw, type OpenClawRegistrationDeps } from "./openclaw"
 import { opencodeV2Server } from "./server-entry"
 import { createSessionHookTestHost } from "./session-hook-test-host"
+import { isolateAgentDiscoveryEnv } from "./test-agent-env"
 import { createToolHookTestHost } from "./tool-hook-test-host"
 
 type OpenClawSchemaConfig = NonNullable<OhMyOpenCodeConfig["openclaw"]>
 type DispatchParams = Parameters<NonNullable<OpenClawRegistrationDeps["dispatchOpenClawEvent"]>>[0]
 type DispatchContext = DispatchParams["context"]
+type SessionRecord = Awaited<ReturnType<Plugin.Context["session"]["get"]>>
+
+function sessionRecord(
+  id: string,
+  options: { parentID?: string; metadata?: Record<string, unknown> } = {},
+): SessionRecord {
+  return unsafeTestValue<SessionRecord>({
+    id,
+    ...(options.parentID === undefined ? {} : { parentID: options.parentID }),
+    ...(options.metadata === undefined ? {} : { metadata: options.metadata }),
+  })
+}
+
+function createContext(
+  root: string,
+  events: ReturnType<typeof createEventBusTestHost>,
+  options: { workspaceID?: string; sessionGet?: (sessionID: string) => Promise<SessionRecord> } = {},
+) {
+  return {
+    location: { directory: root, ...(options.workspaceID ? { workspaceID: options.workspaceID } : {}) },
+    event: { subscribe: events.subscribe },
+    session: {
+      get: async ({ sessionID }: { sessionID: string }) =>
+        options.sessionGet ? options.sessionGet(sessionID) : sessionRecord(sessionID),
+    },
+  } as unknown as Pick<Plugin.Context, "location" | "event" | "session">
+}
 
 function openclawConfig(overrides: Partial<OpenClawSchemaConfig> = {}): OpenClawSchemaConfig {
   return { enabled: true, gateways: {}, hooks: {}, ...overrides }
@@ -25,6 +54,16 @@ function openclawConfig(overrides: Partial<OpenClawSchemaConfig> = {}): OpenClaw
 
 function createConfig(openclaw: OpenClawSchemaConfig): OhMyOpenCodeConfig {
   return { openclaw } as OhMyOpenCodeConfig
+}
+
+function v1SideMetadata(parentSessionID = "ses_parent"): Record<string, unknown> {
+  return {
+    omo_btw_side: {
+      version: 1,
+      parent_session_id: parentSessionID,
+      boundary_message_id: "msg_side",
+    },
+  }
 }
 
 function createDeps(overrides: OpenClawRegistrationDeps = {}) {
@@ -55,15 +94,16 @@ async function mount(
     workspaceID?: string
     deps?: OpenClawRegistrationDeps
     directory?: string
+    sessionGet?: (sessionID: string) => Promise<SessionRecord>
   } = {},
 ) {
   const root = options.directory ?? mkdtempSync(join(tmpdir(), "omo-v2-openclaw-"))
   if (!options.directory) onTestFinished(() => rmSync(root, { recursive: true, force: true }))
   const events = createEventBusTestHost({ directory: root, workspaceID: options.workspaceID })
-  const context = {
-    location: { directory: root, ...(options.workspaceID ? { workspaceID: options.workspaceID } : {}) },
-    event: { subscribe: events.subscribe },
-  } as unknown as Pick<Plugin.Context, "location" | "event">
+  const context = createContext(root, events, {
+    workspaceID: options.workspaceID,
+    sessionGet: options.sessionGet,
+  })
   const fake = createDeps(options.deps)
   const cleanup = await registerOpenClaw(context, options.config ?? createConfig(openclawConfig()), fake.deps)
   onTestFinished(async () => {
@@ -87,11 +127,16 @@ async function close(server: ReturnType<typeof createServer>): Promise<void> {
 }
 
 describe("OpenCode 2 OpenClaw registration", () => {
-  test("#given openclaw is absent, disabled, or non-local #when mounted #then it does nothing", async () => {
-    const cases: Array<{ label: string; options: Parameters<typeof mount>[0] }> = [
-      { label: "absent config", options: { config: {} } },
-      { label: "disabled", options: { config: createConfig(openclawConfig({ enabled: false })) } },
-      { label: "workspace", options: { workspaceID: "wrk_fixture" } },
+  test("#given openclaw is absent, disabled, or non-local #when mounted #then only the disabled block initializes the listener without subscribing", async () => {
+    const disabled = createConfig(openclawConfig({ enabled: false }))
+    const cases: Array<{
+      label: string
+      options: Parameters<typeof mount>[0]
+      initialized: unknown[]
+    }> = [
+      { label: "absent config", options: { config: {} }, initialized: [] },
+      { label: "disabled", options: { config: disabled }, initialized: [disabled.openclaw] },
+      { label: "workspace", options: { workspaceID: "wrk_fixture" }, initialized: [] },
     ]
 
     for (const spec of cases) {
@@ -99,8 +144,71 @@ describe("OpenCode 2 OpenClaw registration", () => {
       expect(host.cleanup, spec.label).toBeUndefined()
       expect(host.events.subscriberCount(), spec.label).toBe(0)
       expect(host.dispatches, spec.label).toEqual([])
-      expect(host.listener.initialized, spec.label).toEqual([])
+      expect(host.listener.initialized, spec.label).toEqual(spec.initialized)
     }
+  })
+
+  test("#given disabled openclaw block and initialize throws #when mounted #then the failure is logged without subscribing", async () => {
+    const fake = createDeps({
+      initializeOpenClaw: async () => {
+        throw new Error("disabled listener boom")
+      },
+    })
+    const host = await mount({ config: createConfig(openclawConfig({ enabled: false })), deps: fake.deps })
+
+    expect(host.cleanup).toBeUndefined()
+    expect(host.events.subscriberCount()).toBe(0)
+    expect(fake.dispatches).toEqual([])
+    expect(fake.logs.some((entry) => entry.message.includes("reply listener initialization failed"))).toBe(true)
+    expect(fake.logs[0]?.data?.error).toBe("disabled listener boom")
+  })
+
+  test("#given disabled openclaw block and a stale pid #when mounted #then initialize stops the stale listener without subscribing", async () => {
+    const root = mkdtempSync(join(tmpdir(), "omo-v2-openclaw-disabled-listener-"))
+    onTestFinished(() => rmSync(root, { recursive: true, force: true }))
+    const stateDir = join(root, ".omo", "openclaw", "state")
+    mkdirSync(stateDir, { recursive: true })
+    const pidFile = join(stateDir, "reply-listener.pid")
+    writeFileSync(pidFile, "999999")
+    const previousHome = process.env.HOME
+    const previousProfile = process.env.USERPROFILE
+    process.env.HOME = root
+    process.env.USERPROFILE = root
+    onTestFinished(() => {
+      if (previousHome === undefined) delete process.env.HOME
+      else process.env.HOME = previousHome
+      if (previousProfile === undefined) delete process.env.USERPROFILE
+      else process.env.USERPROFILE = previousProfile
+    })
+    const events = createEventBusTestHost({ directory: root })
+    const dispatches: string[] = []
+    const cleanup = await registerOpenClaw(
+      createContext(root, events),
+      createConfig(openclawConfig({ enabled: false })),
+      {
+        dispatchOpenClawEvent: async (params) => {
+          dispatches.push(params.rawEvent)
+          return null
+        },
+        log: () => {},
+      },
+    )
+
+    expect(cleanup).toBeUndefined()
+    expect(existsSync(pidFile)).toBe(false)
+    expect(events.subscriberCount()).toBe(0)
+    expect(dispatches).toEqual([])
+  })
+
+  test("#given an active enabled location #when a disabled block mounts #then it does not reinitialize the shared listener", async () => {
+    const enabled = openclawConfig({ replyListener: { discordBotToken: "unit-test-token" } })
+    const first = await mount({ config: createConfig(enabled) })
+    const second = await mount({ config: createConfig(openclawConfig({ enabled: false })) })
+
+    expect(first.listener.initialized).toHaveLength(1)
+    expect(second.cleanup).toBeUndefined()
+    expect(second.listener.initialized).toHaveLength(0)
+    await first.cleanup?.()
   })
 
   test("#given reply listener credentials #when cleaned up #then the user-scoped listener is left running", async () => {
@@ -195,6 +303,99 @@ describe("OpenCode 2 OpenClaw registration", () => {
     expect(host.dispatches.map((entry) => entry.rawEvent)).toEqual(["session.deleted"])
   })
 
+  test("#given BTW side session metadata variants #when lifecycle events fire #then no outbound dispatch happens", async () => {
+    const variants = [
+      { label: "V1 metadata", metadata: v1SideMetadata() },
+      { label: "V2 metadata", metadata: { omoV2SideParentID: "ses_parent" } },
+      { label: "combined metadata", metadata: { omoV2SideParentID: "ses_parent", ...v1SideMetadata() } },
+    ]
+
+    for (const variant of variants) {
+      const host = await mount({
+        sessionGet: async (sessionID) => sessionRecord(sessionID, { metadata: variant.metadata }),
+      })
+      for (const event of [
+        { type: "session.created", data: { sessionID: "ses_side" } },
+        { type: "session.execution.started", data: { sessionID: "ses_side" } },
+        { type: "session.execution.succeeded", data: { sessionID: "ses_side" } },
+        { type: "session.idle", data: { sessionID: "ses_side" } },
+        { type: "session.deleted", data: { sessionID: "ses_side" } },
+      ]) {
+        await host.events.emitAndWait(event)
+      }
+      expect(host.dispatches, variant.label).toEqual([])
+      await host.cleanup?.()
+    }
+  })
+
+  test("#given non-side metadata variants #when lifecycle events fire #then dispatch is unchanged", async () => {
+    const variants = [
+      { label: "unrelated metadata", metadata: { other: true } },
+      { label: "malformed V1 metadata", metadata: { omo_btw_side: { version: 2 } } },
+      { label: "conflicting side parents", metadata: { omoV2SideParentID: "ses_other", ...v1SideMetadata() } },
+    ]
+
+    for (const variant of variants) {
+      const host = await mount({
+        sessionGet: async (sessionID) => sessionRecord(sessionID, { metadata: variant.metadata }),
+      })
+      await host.events.emitAndWait({ type: "session.created", data: { sessionID: "ses_regular" } })
+      await host.events.emitAndWait({ type: "session.execution.started", data: { sessionID: "ses_regular" } })
+      await host.events.emitAndWait({ type: "session.execution.succeeded", data: { sessionID: "ses_regular" } })
+      await host.events.emitAndWait({ type: "session.deleted", data: { sessionID: "ses_regular" } })
+      expect(
+        host.dispatches.map((entry) => entry.rawEvent),
+        variant.label,
+      ).toEqual(["session.created", "session.idle", "session.deleted"])
+      await host.cleanup?.()
+    }
+  })
+
+  test("#given a child session with inherited side metadata #when lifecycle events fire #then only session.created stays skipped", async () => {
+    const host = await mount({
+      sessionGet: async (sessionID) =>
+        sessionRecord(sessionID, { parentID: "ses_side", metadata: { omoV2SideParentID: "ses_parent" } }),
+    })
+    await host.events.emitAndWait({ type: "session.created", data: { sessionID: "ses_child", parentID: "ses_side" } })
+    await host.events.emitAndWait({ type: "session.execution.started", data: { sessionID: "ses_child" } })
+    await host.events.emitAndWait({ type: "session.execution.succeeded", data: { sessionID: "ses_child" } })
+    await host.events.emitAndWait({ type: "session.deleted", data: { sessionID: "ses_child" } })
+
+    expect(host.dispatches.map((entry) => entry.rawEvent)).toEqual(["session.idle", "session.deleted"])
+  })
+
+  test("#given session lookup fails #when lifecycle events fire #then dispatch fails open like V1 untracked sessions", async () => {
+    const host = await mount({
+      sessionGet: async () => {
+        throw new Error("lookup failed")
+      },
+    })
+    await host.events.emitAndWait({ type: "session.created", data: { sessionID: "ses_unreadable" } })
+    await host.events.emitAndWait({ type: "session.execution.succeeded", data: { sessionID: "ses_unreadable" } })
+    await host.events.emitAndWait({ type: "session.deleted", data: { sessionID: "ses_unreadable" } })
+
+    expect(host.dispatches.map((entry) => entry.rawEvent)).toEqual([
+      "session.created",
+      "session.idle",
+      "session.deleted",
+    ])
+  })
+
+  test("#given a side session observed before deletion #when lookup fails on session.deleted #then deletion stays suppressed", async () => {
+    let lookupFails = false
+    const host = await mount({
+      sessionGet: async (sessionID) => {
+        if (lookupFails) throw new Error("session deleted")
+        return sessionRecord(sessionID, { metadata: { omoV2SideParentID: "ses_parent" } })
+      },
+    })
+    await host.events.emitAndWait({ type: "session.execution.started", data: { sessionID: "ses_side" } })
+    lookupFails = true
+    await host.events.emitAndWait({ type: "session.deleted", data: { sessionID: "ses_side" } })
+
+    expect(host.dispatches).toEqual([])
+  })
+
   test("#given an active observer #when cleaned up #then the event subscription is removed", async () => {
     const host = await mount()
     expect(host.events.subscriberCount()).toBe(1)
@@ -222,10 +423,7 @@ describe("OpenCode 2 OpenClaw registration", () => {
       else process.env.USERPROFILE = previousProfile
     })
     const events = createEventBusTestHost({ directory: root })
-    const context = {
-      location: { directory: root },
-      event: { subscribe: events.subscribe },
-    } as unknown as Pick<Plugin.Context, "location" | "event">
+    const context = createContext(root, events)
 
     const cleanup = await registerOpenClaw(context, createConfig(openclawConfig()), {
       dispatchOpenClawEvent: async () => null,
@@ -284,10 +482,7 @@ describe("OpenCode 2 OpenClaw registration", () => {
     const root = mkdtempSync(join(tmpdir(), "omo-v2-openclaw-loopback-"))
     onTestFinished(() => rmSync(root, { recursive: true, force: true }))
     const events = createEventBusTestHost({ directory: root })
-    const context = {
-      location: { directory: root },
-      event: { subscribe: events.subscribe },
-    } as unknown as Pick<Plugin.Context, "location" | "event">
+    const context = createContext(root, events)
     const cleanup = await registerOpenClaw(context, createConfig(openclaw), {
       initializeOpenClaw: async () => {},
       log: () => {},
@@ -327,14 +522,71 @@ describe("OpenCode 2 OpenClaw registration", () => {
     })
     expect(lookupByMessageId("discord-bot", messageId)).toBeNull()
   })
+
+  test("#given side session metadata and real runtime dispatch #when lifecycle events fire #then no gateway wake or reply registry mapping is written", async () => {
+    const payloads: Array<Record<string, unknown>> = []
+    const server = createServer(async (req: IncomingMessage, res: ServerResponse) => {
+      const chunks: Buffer[] = []
+      for await (const chunk of req) chunks.push(Buffer.from(chunk))
+      payloads.push(JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>)
+      res.writeHead(200, { "content-type": "application/json" })
+      res.end(JSON.stringify({ messageId: "msg_side_should_not_exist", platform: "discord", channelId: "chan_side" }))
+    })
+    onTestFinished(async () => {
+      await close(server)
+    })
+    const port = await listen(server)
+    const gateway = { type: "http" as const, url: `http://127.0.0.1:${port}/hook`, method: "POST" }
+    const openclaw = openclawConfig({
+      gateways: { gateway },
+      hooks: {
+        "session-start": { enabled: true, gateway: "gateway", instruction: "start {{sessionId}}" },
+        stop: { enabled: true, gateway: "gateway", instruction: "stop {{sessionId}}" },
+        "session-end": { enabled: true, gateway: "gateway", instruction: "end {{sessionId}}" },
+      },
+    })
+    const root = mkdtempSync(join(tmpdir(), "omo-v2-openclaw-side-loopback-"))
+    onTestFinished(() => rmSync(root, { recursive: true, force: true }))
+    const events = createEventBusTestHost({ directory: root })
+    const context = createContext(root, events, {
+      sessionGet: async (sessionID) => sessionRecord(sessionID, { metadata: { omoV2SideParentID: "ses_parent" } }),
+    })
+    const cleanup = await registerOpenClaw(context, createConfig(openclaw), {
+      initializeOpenClaw: async () => {},
+      getTmuxPaneId: () => "%9",
+      getTmuxSession: () => "session-side",
+      log: () => {},
+    })
+    onTestFinished(async () => {
+      await cleanup?.()
+    })
+    const sessionID = `ses_side_${Date.now()}`
+    onTestFinished(() => {
+      removeSession(sessionID)
+    })
+
+    await events.emitAndWait({ type: "session.created", data: { sessionID } })
+    await events.emitAndWait({ type: "session.execution.started", data: { sessionID } })
+    await events.emitAndWait({ type: "session.execution.succeeded", data: { sessionID } })
+    await events.emitAndWait({ type: "session.idle", data: { sessionID } })
+    await events.emitAndWait({ type: "session.deleted", data: { sessionID } })
+
+    expect(payloads).toEqual([])
+    expect(lookupByMessageId("discord-bot", "msg_side_should_not_exist")).toBeNull()
+    expect(loadAllMappings().filter((mapping) => mapping.sessionId === sessionID)).toEqual([])
+  })
 })
 
 function serverFixture(options: { config?: unknown; experimentalV2?: boolean; workspaceID?: string } = {}) {
+  const env = isolateAgentDiscoveryEnv()
   const root = mkdtempSync(join(tmpdir(), "omo-v2-openclaw-server-"))
   const directory = join(root, "project")
   mkdirSync(join(directory, ".omo"), { recursive: true })
   writeFileSync(join(directory, ".omo", "omo.json"), JSON.stringify(options.config ?? { "[opencode]": {} }))
-  onTestFinished(() => rmSync(root, { recursive: true, force: true }))
+  onTestFinished(() => {
+    rmSync(root, { recursive: true, force: true })
+    env.cleanup()
+  })
   const hooks = createSessionHookTestHost(async () => [])
   const tools = createToolHookTestHost()
   const events = createEventBusTestHost({ directory, workspaceID: options.workspaceID })

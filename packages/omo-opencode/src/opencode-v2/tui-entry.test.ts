@@ -1,9 +1,11 @@
 import { describe, expect, it } from "bun:test"
+import type { KeyEvent } from "@opentui/core"
 import type { Context, DialogSelectOptions, KeymapCommand, KeymapLayer, Route, SlotClaim, ToastOptions } from "@opencode/plugin/tui/context"
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
+import { unsafeTestValue } from "../../../../test-support/unsafe-test-value"
 import { NATIVE_EDITION_GUIDE_URL, NATIVE_EDITION_INSTALL_COMMAND } from "../cli/native-edition-hint"
 import tuiModule from "../tui"
 import { showOpenCodeV2Notice } from "./tui-entry"
@@ -39,6 +41,7 @@ function recordingHost({
   const sessions = new Map<string, SessionRow>([parent, side, child].map((record) => [record.id, record]))
   let route: Route = { type: "home" }
   let mode = "base"
+  let pendingKeys: string[] = []
   let panel: ReturnType<Context["ui"]["panel"]["current"]>
   const createInputs: Parameters<Context["client"]["session"]["create"]>[0][] = []
   const prompts: Parameters<Context["client"]["session"]["prompt"]>[0][] = []
@@ -87,6 +90,7 @@ function recordingHost({
         }
       },
       mode: { current: () => mode },
+      pending: () => pendingKeys.map((key) => ({ key })),
     },
     data: {
       on: (type: string, listener: (typeof listeners extends Map<string, infer Fn> ? Fn : never)) => {
@@ -96,6 +100,9 @@ function recordingHost({
       session: {
         get: (id: string) => id === side.id ? side : id === parent.id ? parent : undefined,
         status: () => "idle",
+        pending: { list: () => [] },
+        permission: { list: () => [] },
+        form: { list: () => [] },
       },
       job: { list: () => [] },
     },
@@ -137,7 +144,25 @@ function recordingHost({
     context: context as unknown as Context, shown, slots, listeners, commands, router, panel: context.ui.panel,
     parent, side, child, sessions, session, dialog, choices, createInputs, prompts,
     setMode: (next: string) => { mode = next },
+    setPending: (keys: string[]) => { pendingKeys = keys },
   }
+}
+
+function keyEvent(name: string, eventType: "press" | "repeat" | "release" = "press"): KeyEvent {
+  return unsafeTestValue<KeyEvent>({
+    name,
+    eventType,
+    ctrl: name === "_",
+    meta: false,
+    shift: false,
+    option: false,
+    sequence: "",
+    number: false,
+    raw: "",
+    source: "raw",
+    preventDefault: () => undefined,
+    stopPropagation: () => undefined,
+  })
 }
 
 async function setupHost(host: ReturnType<typeof recordingHost>) {
@@ -994,5 +1019,109 @@ describe("OpenCode 2 retained side chooser", () => {
       releaseSecond.resolve()
       await cleanup()
     }
+  })
+})
+
+describe("OpenCode 2 TUI side shortcuts", () => {
+  function sideShortcuts(host: ReturnType<typeof recordingHost>) {
+    const picker = host.commands.get("omo.sides")
+    const escape = host.commands.get("omo.side.escape")
+    if (!picker || !escape) throw new Error("Missing side shortcut commands")
+    return { picker, escape }
+  }
+
+  it("binds the Ctrl slash aliases to the retained side picker and Escape to side return", async () => {
+    // given
+    const host = recordingHost()
+    host.router.navigate({ type: "session", sessionID: host.parent.id })
+
+    // when
+    const cleanup = await setupHost(host)
+    const { picker, escape } = sideShortcuts(host)
+
+    // then
+    expect(picker.bind).toBe("ctrl+/,ctrl+_,ctrl+7")
+    expect(picker.slash).toEqual({ name: "omo-sides" })
+    expect(escape.bind).toBe("escape")
+    expect(escape.palette).toBeUndefined()
+    expect(escape.slash).toBeUndefined()
+    await cleanup()
+  })
+
+  it("opens the retained side picker from a Ctrl slash key event only in base mode", async () => {
+    // given
+    const host = recordingHost()
+    host.router.navigate({ type: "session", sessionID: host.parent.id })
+    const cleanup = await setupHost(host)
+    const { picker } = sideShortcuts(host)
+
+    // when
+    host.setMode("modal")
+    expect(picker.run(undefined, keyEvent("_"))).toBe(false)
+    host.setMode("autocomplete")
+    expect(picker.run(undefined, keyEvent("_"))).toBe(false)
+    host.setMode("base")
+    await picker.run(undefined, keyEvent("_"))
+
+    // then
+    expect(host.choices).toHaveLength(1)
+    expect(host.router.current()).toEqual({ type: "session", sessionID: host.side.id })
+    await cleanup()
+  })
+
+  it("returns from an idle side to its parent on the second Escape", async () => {
+    // given
+    const host = recordingHost()
+    host.router.navigate({ type: "session", sessionID: host.side.id })
+    const cleanup = await setupHost(host)
+    const { escape } = sideShortcuts(host)
+
+    // when
+    expect(escape.run(undefined, keyEvent("escape"))).toBe(false)
+    await escape.run(undefined, keyEvent("escape"))
+
+    // then
+    expect(host.router.current()).toEqual({ type: "session", sessionID: host.parent.id })
+    await cleanup()
+  })
+
+  it("yields dialog Escape and resets the pair while modal", async () => {
+    // given
+    const host = recordingHost()
+    host.router.navigate({ type: "session", sessionID: host.side.id })
+    const cleanup = await setupHost(host)
+    const { escape } = sideShortcuts(host)
+
+    // when
+    expect(escape.run(undefined, keyEvent("escape"))).toBe(false)
+    host.setMode("modal")
+    expect(escape.run(undefined, keyEvent("escape"))).toBe(false)
+    host.setMode("base")
+    expect(escape.run(undefined, keyEvent("escape"))).toBe(false)
+
+    // then
+    expect(host.router.current()).toEqual({ type: "session", sessionID: host.side.id })
+    await cleanup()
+  })
+
+  it("resets the Escape pair when the side picker opens and while keys are pending", async () => {
+    // given
+    const host = recordingHost()
+    host.router.navigate({ type: "session", sessionID: host.side.id })
+    const cleanup = await setupHost(host)
+    const { picker, escape } = sideShortcuts(host)
+
+    // when
+    expect(escape.run(undefined, keyEvent("escape"))).toBe(false)
+    await picker.run(undefined, keyEvent("_"))
+    expect(escape.run(undefined, keyEvent("escape"))).toBe(false)
+    host.setPending(["ctrl+x"])
+    expect(escape.run(undefined, keyEvent("escape"))).toBe(false)
+    host.setPending([])
+    expect(escape.run(undefined, keyEvent("escape"))).toBe(false)
+
+    // then
+    expect(host.router.current()).toEqual({ type: "session", sessionID: host.side.id })
+    await cleanup()
   })
 })

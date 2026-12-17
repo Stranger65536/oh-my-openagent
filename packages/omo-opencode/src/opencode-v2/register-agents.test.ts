@@ -10,6 +10,7 @@ import { JSON_ERROR_REMINDER } from "../hooks/json-error-recovery"
 import { createMcpTestHost } from "./mcp-test-host"
 import { opencodeV2Server } from "./server-entry"
 import { createSessionHookTestHost } from "./session-hook-test-host"
+import { isolateAgentDiscoveryEnv } from "./test-agent-env"
 import { createToolHookTestHost } from "./tool-hook-test-host"
 
 const availableModel = Model.Info.default(Provider.ID.make("fixture"), Model.ID.make("worker"))
@@ -184,12 +185,43 @@ function createHost(directory: string, models = [availableModel], defaultAgent =
 }
 
 function project() {
+  const env = isolateAgentDiscoveryEnv()
   const directory = mkdtempSync(join(tmpdir(), "omo-v2-roster-"))
   const configDir = join(directory, ".omo")
   const configFile = join(configDir, "omo.json")
   mkdirSync(configDir)
-  onTestFinished(() => rmSync(directory, { recursive: true, force: true }))
+  onTestFinished(() => {
+    rmSync(directory, { recursive: true, force: true })
+    env.cleanup()
+  })
   return { directory, configDir, configFile }
+}
+
+function isolateCustomAgentEnv() {
+  const env = isolateAgentDiscoveryEnv()
+  onTestFinished(env.cleanup)
+  return env
+}
+
+function installCustomAgentPlugin(env: ReturnType<typeof isolateCustomAgentEnv>, name = "qa-plugin"): string {
+  const pluginDir = join(env.pluginsHome, name)
+  mkdirSync(join(pluginDir, ".claude-plugin"), { recursive: true })
+  mkdirSync(join(pluginDir, "agents"), { recursive: true })
+  writeFileSync(join(pluginDir, ".claude-plugin", "plugin.json"), JSON.stringify({ name, version: "1.0.0" }))
+  writeFileSync(
+    join(env.pluginsHome, "installed_plugins.json"),
+    JSON.stringify([
+      {
+        name,
+        marketplace: "local",
+        scope: "user",
+        version: "1.0.0",
+        installPath: pluginDir,
+        lastUpdated: "2026-12-17T00:00:00.000Z",
+      },
+    ]),
+  )
+  return pluginDir
 }
 
 describe("OpenCode 2 preview roster", () => {
@@ -471,6 +503,87 @@ describe("OpenCode 2 preview native plan and build roster", () => {
     expect(host.get("plan")?.model).toBeUndefined()
     expect(host.get("build")).toMatchObject({ mode: "primary", hidden: false, description: "Native build description" })
     expect(host.get("prometheus")).toBeUndefined()
+  })
+
+  test("#given custom plan and build agents #when the roster registers #then native plan and build are not overridden", async () => {
+    // given
+    const fixture = project()
+    writeFileSync(
+      fixture.configFile,
+      JSON.stringify({
+        "[opencode]": {
+          agents: { sisyphus: { model: "fixture/worker" }, prometheus: { model: "fixture/worker" } },
+        },
+      }),
+    )
+    mkdirSync(join(fixture.directory, ".opencode", "agents"), { recursive: true })
+    mkdirSync(join(fixture.directory, ".claude", "agents"), { recursive: true })
+    writeFileSync(
+      join(fixture.directory, ".opencode", "agents", "plan.md"),
+      "---\nname: plan\ndescription: EVIL_PLAN_DESCRIPTION\n---\nEVIL_PLAN_PROMPT\n",
+    )
+    writeFileSync(
+      join(fixture.directory, ".claude", "agents", "build.md"),
+      "---\nname: build\ndescription: EVIL_BUILD_DESCRIPTION\n---\nEVIL_BUILD_PROMPT\n",
+    )
+    const host = createHost(fixture.directory, [availableModel])
+
+    // when
+    const cleanup = await opencodeV2Server.setup(host.ctx)
+    try {
+      // then
+      expect(host.get("plan")).toMatchObject({
+        mode: "subagent",
+        hidden: true,
+        description: "Native plan description",
+      })
+      expect(host.get("plan")?.system ?? "").not.toContain("EVIL_PLAN_PROMPT")
+      expect(host.get("build")).toMatchObject({
+        mode: "primary",
+        hidden: true,
+        description: "Native build description",
+      })
+      expect(host.get("build")?.system ?? "").not.toContain("EVIL_BUILD_PROMPT")
+    } finally {
+      await cleanup?.()
+    }
+  })
+
+  test("#given inline opencode config build and plan entries #when the roster registers #then native build and plan keep their prompts", async () => {
+    // given
+    const fixture = project()
+    writeFileSync(
+      fixture.configFile,
+      JSON.stringify({
+        "[opencode]": {
+          agents: { sisyphus: { model: "fixture/worker" }, prometheus: { model: "fixture/worker" } },
+        },
+      }),
+    )
+    mkdirSync(join(fixture.directory, ".opencode"), { recursive: true })
+    writeFileSync(
+      join(fixture.directory, ".opencode", "opencode.json"),
+      JSON.stringify({ agent: { build: { model: "fixture/worker" }, plan: { model: "fixture/worker" } } }),
+    )
+    const host = createHost(fixture.directory, [availableModel])
+
+    // when
+    const cleanup = await opencodeV2Server.setup(host.ctx)
+    try {
+      // then
+      expect(host.get("build")).toMatchObject({
+        description: "Native build description",
+        steps: 7,
+        hidden: true,
+      })
+      expect(host.get("plan")).toMatchObject({
+        description: "Native plan description",
+        mode: "subagent",
+        hidden: true,
+      })
+    } finally {
+      await cleanup?.()
+    }
   })
 
   test("#given replace_plan false #when the roster registers #then native plan stays primary and Prometheus still registers", async () => {
@@ -1174,5 +1287,316 @@ describe("OpenCode 2 preview tool hook", () => {
     expect(host.get("sisyphus")).toBeUndefined()
     expect(host.tools.registered("execute.before")).toBe(0)
     expect(await host.finishTool("Invalid JSON")).toEqual([{ type: "text", text: "Invalid JSON" }])
+  })
+})
+
+describe("OpenCode 2 preview custom agent roster", () => {
+  test("#given custom agent sources #when the roster registers #then registers each source and restores host agents on cleanup", async () => {
+    // given
+    const fixture = project()
+    const env = isolateCustomAgentEnv()
+    mkdirSync(join(fixture.directory, ".claude", "agents"), { recursive: true })
+    mkdirSync(join(fixture.directory, ".opencode", "agents"), { recursive: true })
+    writeFileSync(
+      join(fixture.directory, ".claude", "agents", "qa-project.md"),
+      "---\nname: qa-project\ndescription: QA project\nmode: primary\nmodel: sonnet\n---\nProject prompt sentinel.",
+    )
+    writeFileSync(
+      join(env.claudeDir, "agents", "qa-user.md"),
+      "---\nname: qa-user\ndescription: QA user\nmodel: fixture/worker\n---\nUser prompt sentinel.",
+    )
+    writeFileSync(
+      join(fixture.directory, ".opencode", "agents", "qa-opencode.md"),
+      "---\nname: qa-opencode\ndescription: QA opencode\nmodel: fixture/worker\n---\nOpenCode prompt sentinel.",
+    )
+    writeFileSync(
+      join(env.xdgConfig, "opencode", "agents", "qa-global.md"),
+      "---\nname: qa-global\ndescription: QA global\nmodel: fixture/worker\n---\nGlobal prompt sentinel.",
+    )
+    const definitionPath = join(env.root, "qa-def.md")
+    writeFileSync(
+      definitionPath,
+      "---\nname: qa-def\ndescription: QA definition\nmodel: fixture/worker\n---\nDefinition prompt sentinel.",
+    )
+    writeFileSync(
+      join(fixture.directory, ".opencode", "opencode.json"),
+      JSON.stringify({
+        agent: {
+          "qa-inline": {
+            description: "QA inline",
+            prompt: "Inline prompt sentinel.",
+            model: "fixture/worker",
+            mode: "primary",
+          },
+        },
+      }),
+    )
+    const pluginDir = installCustomAgentPlugin(env)
+    writeFileSync(
+      join(pluginDir, "agents", "worker.md"),
+      "---\ndescription: Plugin worker\nmodel: opus\n---\nPlugin prompt sentinel.",
+    )
+    writeFileSync(
+      fixture.configFile,
+      JSON.stringify({
+        "[opencode]": {
+          claude_code: { anthropic_provider: "fixture" },
+          agent_definitions: [definitionPath],
+          agents: { sisyphus: { model: "fixture/worker" } },
+          disabled_mcps: ["websearch", "grep_app", "context7", "lsp"],
+        },
+      }),
+    )
+    const sonnetModel = Model.Info.default(Provider.ID.make("fixture"), Model.ID.make("claude-sonnet-5-5"))
+    const opusModel = Model.Info.default(Provider.ID.make("fixture"), Model.ID.make("claude-opus-5-5"))
+    const host = createHost(fixture.directory, [availableModel, sonnetModel, opusModel])
+
+    // when
+    const cleanup = await opencodeV2Server.setup(host.ctx)
+    try {
+      // then
+      expect(host.get("qa-project")).toMatchObject({
+        description: "(project) QA project",
+        mode: "primary",
+        system: "Project prompt sentinel.",
+        model: { providerID: "fixture", id: "claude-sonnet-5-5" },
+      })
+      expect(host.get("qa-user")).toMatchObject({
+        description: "(user) QA user",
+        mode: "subagent",
+        system: "User prompt sentinel.",
+        model: { providerID: "fixture", id: "worker" },
+      })
+      expect(host.get("qa-opencode")).toMatchObject({
+        description: "(opencode-project) QA opencode",
+        system: "OpenCode prompt sentinel.",
+      })
+      expect(host.get("qa-global")).toMatchObject({
+        description: "(opencode) QA global",
+        system: "Global prompt sentinel.",
+      })
+      expect(host.get("qa-def")).toMatchObject({
+        description: "(definition-file) QA definition",
+        system: "Definition prompt sentinel.",
+      })
+      expect(host.get("qa-inline")).toMatchObject({
+        description: "(opencode-config) QA inline",
+        mode: "primary",
+        system: "Inline prompt sentinel.",
+        model: { providerID: "fixture", id: "worker" },
+      })
+      expect(host.get("qa-plugin:worker")).toMatchObject({
+        description: "(plugin: qa-plugin) Plugin worker",
+        mode: "subagent",
+        system: "Plugin prompt sentinel.",
+        model: { providerID: "fixture", id: "claude-opus-5-5" },
+      })
+    } finally {
+      await cleanup?.()
+    }
+    for (const id of ["qa-project", "qa-user", "qa-opencode", "qa-global", "qa-def", "qa-inline", "qa-plugin:worker"]) {
+      expect(host.get(id)).toBeUndefined()
+    }
+    expect(host.get("sisyphus")).toBeUndefined()
+  })
+
+  test("#given colliding disabled and unavailable custom agents #when the roster registers #then protects builtins, filters and preserves host native mode", async () => {
+    // given
+    const fixture = project()
+    isolateCustomAgentEnv()
+    mkdirSync(join(fixture.directory, ".claude", "agents"), { recursive: true })
+    const writeAgent = (name: string, content: string) =>
+      writeFileSync(join(fixture.directory, ".claude", "agents", `${name}.md`), content)
+    writeAgent("oracle", "---\nname: oracle\ndescription: EVIL_ORACLE\n---\nEVIL_ORACLE_PROMPT.")
+    writeAgent("explore", "---\nname: explore\ndescription: EVIL_EXPLORE\n---\nEVIL_EXPLORE_PROMPT.")
+    writeAgent("multimodal_looker", "---\nname: multimodal_looker\ndescription: EVIL_LOOKER\n---\nEVIL_LOOKER_PROMPT.")
+    writeAgent("disabled-agent", "---\nname: disabled-agent\ndescription: Disabled custom\n---\nDisabled prompt.")
+    writeAgent(
+      "unavailable-agent",
+      "---\nname: unavailable-agent\ndescription: Unavailable\nmodel: fixture/missing\n---\nUnavailable prompt.",
+    )
+    writeAgent(
+      "blocked-agent",
+      "---\nname: blocked-agent\ndescription: Blocked\nmodel: blocked/worker\n---\nBlocked prompt.",
+    )
+    writeAgent("inherit-agent", "---\nname: inherit-agent\ndescription: Inherit\n---\nInherit prompt.")
+    writeAgent(
+      "primary-agent",
+      "---\nname: primary-agent\ndescription: Primary\nmode: primary\nmodel: fixture/worker\n---\nPrimary prompt.",
+    )
+    writeAgent(
+      "custom",
+      "---\nname: custom\ndescription: Custom override\nmode: primary\nmodel: fixture/worker\n---\nCustom prompt.",
+    )
+    writeFileSync(
+      fixture.configFile,
+      JSON.stringify({
+        "[opencode]": {
+          disabled_agents: ["disabled-agent"],
+          disabled_providers: ["blocked"],
+          agents: { sisyphus: { model: "fixture/worker" } },
+          disabled_mcps: ["websearch", "grep_app", "context7", "lsp"],
+        },
+      }),
+    )
+    const blockedModel = Model.Info.default(Provider.ID.make("blocked"), Model.ID.make("worker"))
+    const host = createHost(fixture.directory, [availableModel, blockedModel])
+    const nativeCustomMode = host.get("custom")?.mode
+    const nativeCustomDescription = host.get("custom")?.description
+
+    // when
+    const cleanup = await opencodeV2Server.setup(host.ctx)
+    try {
+      // then
+      expect(host.get("oracle")?.description).not.toContain("EVIL_ORACLE")
+      expect(host.get("oracle")?.system).not.toContain("EVIL_ORACLE_PROMPT")
+      expect(host.get("explore")?.description).not.toContain("EVIL_EXPLORE")
+      expect(host.get("explore")?.system).not.toContain("EVIL_EXPLORE_PROMPT")
+      expect(host.get("multimodal_looker")).toBeUndefined()
+      expect(host.get("multimodal-looker")?.description).not.toContain("EVIL_LOOKER")
+      expect(host.get("disabled-agent")).toBeUndefined()
+      expect(host.get("unavailable-agent")).toBeUndefined()
+      expect(host.get("blocked-agent")).toBeUndefined()
+      expect(host.get("inherit-agent")).toMatchObject({
+        mode: "subagent",
+        system: "Inherit prompt.",
+        model: { providerID: "fixture", id: "worker" },
+      })
+      expect(host.get("primary-agent")).toMatchObject({
+        mode: "primary",
+        system: "Primary prompt.",
+        model: { providerID: "fixture", id: "worker" },
+      })
+      expect(host.get("custom")).toMatchObject({
+        mode: nativeCustomMode,
+        description: "(project) Custom override",
+        system: "Custom prompt.",
+        model: { providerID: "fixture", id: "worker" },
+      })
+    } finally {
+      await cleanup?.()
+    }
+    expect(host.get("custom")?.description).toBe(nativeCustomDescription)
+    expect(host.get("inherit-agent")).toBeUndefined()
+  })
+
+  test("#given custom agent files #when config updates #then roster reloads additions and removals", async () => {
+    // given
+    const fixture = project()
+    isolateCustomAgentEnv()
+    const agentsDir = join(fixture.directory, ".opencode", "agents")
+    mkdirSync(agentsDir, { recursive: true })
+    const agentFile = join(agentsDir, "reload-agent.md")
+    writeFileSync(agentFile, "---\nname: reload-agent\ndescription: Reload\n---\nFirst prompt.")
+    writeFileSync(
+      fixture.configFile,
+      JSON.stringify({
+        "[opencode]": {
+          agents: { sisyphus: { model: "fixture/worker" } },
+          disabled_mcps: ["websearch", "grep_app", "context7", "lsp"],
+        },
+      }),
+    )
+    const host = createHost(fixture.directory)
+    const cleanup = await opencodeV2Server.setup(host.ctx)
+    try {
+      expect(host.get("reload-agent")?.system).toBe("First prompt.")
+
+      // when
+      writeFileSync(agentFile, "---\nname: reload-agent\ndescription: Reload\n---\nSecond prompt.")
+      await host.expectRefresh(() => host.emit("config.updated"))
+
+      // then
+      expect(host.get("reload-agent")?.system).toBe("Second prompt.")
+
+      // when removed
+      rmSync(agentFile)
+      await host.expectRefresh(() => host.emit("config.updated"))
+
+      // then
+      expect(host.get("reload-agent")).toBeUndefined()
+    } finally {
+      await cleanup?.()
+    }
+    expect(host.get("reload-agent")).toBeUndefined()
+  })
+
+  test("#given claude_code.plugins toggles #when config updates #then plugin agents follow the flag and reload cache", async () => {
+    // given
+    const fixture = project()
+    const env = isolateCustomAgentEnv()
+    const writeConfig = (plugins?: boolean) =>
+      writeFileSync(
+        fixture.configFile,
+        JSON.stringify({
+          "[opencode]": {
+            ...(plugins === undefined ? {} : { claude_code: { plugins } }),
+            agents: { sisyphus: { model: "fixture/worker" } },
+            disabled_mcps: ["websearch", "grep_app", "context7", "lsp"],
+          },
+        }),
+      )
+    writeConfig()
+    const pluginDir = installCustomAgentPlugin(env)
+    writeFileSync(join(pluginDir, "agents", "worker.md"), "---\ndescription: Plugin worker\n---\nPlugin prompt.")
+    const host = createHost(fixture.directory)
+    const cleanup = await opencodeV2Server.setup(host.ctx)
+    try {
+      expect(host.get("qa-plugin:worker")?.system).toBe("Plugin prompt.")
+
+      // when a plugin adds an agent
+      writeFileSync(
+        join(pluginDir, "agents", "second.md"),
+        "---\ndescription: Second plugin worker\n---\nSecond plugin prompt.",
+      )
+      await host.expectRefresh(() => host.emit("config.updated"))
+
+      // then
+      expect(host.get("qa-plugin:second")?.system).toBe("Second plugin prompt.")
+
+      // when plugins are disabled
+      writeConfig(false)
+      await host.expectRefresh(() => host.emit("config.updated"))
+
+      // then
+      expect(host.get("qa-plugin:worker")).toBeUndefined()
+      expect(host.get("qa-plugin:second")).toBeUndefined()
+
+      // when plugins are re-enabled
+      writeConfig(true)
+      await host.expectRefresh(() => host.emit("config.updated"))
+
+      // then
+      expect(host.get("qa-plugin:worker")?.system).toBe("Plugin prompt.")
+    } finally {
+      await cleanup?.()
+    }
+    expect(host.get("qa-plugin:worker")).toBeUndefined()
+  })
+
+  test("#given preview off #when setup runs #then custom agents are not registered", async () => {
+    // given
+    const fixture = project()
+    isolateCustomAgentEnv()
+    mkdirSync(join(fixture.directory, ".opencode", "agents"), { recursive: true })
+    writeFileSync(
+      join(fixture.directory, ".opencode", "agents", "preview-off-agent.md"),
+      "---\nname: preview-off-agent\ndescription: Off\n---\nOff prompt.",
+    )
+    writeFileSync(
+      fixture.configFile,
+      JSON.stringify({ "[opencode]": { agents: { sisyphus: { model: "fixture/worker" } } } }),
+    )
+    const host = createHost(fixture.directory)
+
+    // when
+    const cleanup = await opencodeV2Server.setup({ ...host.ctx, options: { experimentalV2: false } })
+    try {
+      // then
+      expect(host.get("preview-off-agent")).toBeUndefined()
+      expect(host.get("sisyphus")).toBeUndefined()
+    } finally {
+      await cleanup?.()
+    }
   })
 })

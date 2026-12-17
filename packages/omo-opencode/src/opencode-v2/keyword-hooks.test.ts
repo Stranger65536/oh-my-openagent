@@ -8,6 +8,7 @@ import type { SessionContext, SessionPrompt } from "@opencode/plugin/promise/ses
 import { createMcpTestHost } from "./mcp-test-host"
 import { opencodeV2Server } from "./server-entry"
 import { createSessionHookTestHost } from "./session-hook-test-host"
+import { isolateAgentDiscoveryEnv } from "./test-agent-env"
 import { createToolHookTestHost } from "./tool-hook-test-host"
 
 type Stored = Awaited<ReturnType<Plugin.Context["session"]["context"]>>[number]
@@ -18,11 +19,15 @@ const guidance = (text: string, prompt: string) => `${text}\n\n---\n\n${prompt}`
 const gpt = Model.Ref.parse(`${Provider.ID.openai}/gpt-5.4`)
 
 function fixture(config: unknown = {}, experimentalV2 = true) {
+  const env = isolateAgentDiscoveryEnv()
   const directory = mkdtempSync(join(tmpdir(), "omo-v2-keywords-"))
   const configDir = join(directory, ".omo")
   mkdirSync(configDir)
   writeFileSync(join(configDir, "omo.json"), JSON.stringify(config))
-  onTestFinished(() => rmSync(directory, { force: true, recursive: true }))
+  onTestFinished(() => {
+    rmSync(directory, { force: true, recursive: true })
+    env.cleanup()
+  })
   let counter = 0
   const history = new Map<SessionPrompt["sessionID"], Stored[]>()
   let hold: Promise<void> | undefined
@@ -38,34 +43,67 @@ function fixture(config: unknown = {}, experimentalV2 = true) {
     location: { directory, workspaceID: undefined },
     session: {
       ...hooks.session,
-      prompt() { throw new Error("Unexpected plugin prompt admission") },
-      synthetic() { throw new Error("Unexpected plugin synthetic admission") },
-      compact() { throw new Error("Unexpected plugin compaction admission") },
-      command() { throw new Error("Unexpected plugin command admission") },
+      prompt() {
+        throw new Error("Unexpected plugin prompt admission")
+      },
+      synthetic() {
+        throw new Error("Unexpected plugin synthetic admission")
+      },
+      compact() {
+        throw new Error("Unexpected plugin compaction admission")
+      },
+      command() {
+        throw new Error("Unexpected plugin command admission")
+      },
     },
     tool: tools.tool,
     mcp: createMcpTestHost().mcp,
-    agent: { async transform() { return { async dispose() {} } } },
-    model: {
-      async list() { return { data: [] } },
-      async default() { return { data: undefined } },
+    agent: {
+      async transform() {
+        return { async dispose() {} }
+      },
     },
-    event: { async *subscribe() { yield* [] } },
+    model: {
+      async list() {
+        return { data: [] }
+      },
+      async default() {
+        return { data: undefined }
+      },
+    },
+    event: {
+      async *subscribe() {
+        yield* []
+      },
+    },
   } as Plugin.Context
 
-  async function admit(text: string, { sessionID = sessionA, metadata, synthetic, skillText }: {
-    sessionID?: SessionPrompt["sessionID"]
-    metadata?: SessionPrompt["metadata"]
-    synthetic?: boolean
-    skillText?: string
-  } = {}) {
+  async function admit(
+    text: string,
+    {
+      sessionID = sessionA,
+      metadata,
+      synthetic,
+      skillText,
+    }: {
+      sessionID?: SessionPrompt["sessionID"]
+      metadata?: SessionPrompt["metadata"]
+      synthetic?: boolean
+      skillText?: string
+    } = {},
+  ) {
     const messageID = `msg_${++counter}` as SessionPrompt["messageID"]
     const event: SessionPrompt = { sessionID, messageID, prompt: { text }, delivery: "queue", metadata }
     if (!synthetic) await hooks.dispatch("prompt", event)
     const stored = {
-      type: synthetic ? "synthetic" as const : "user" as const,
-      id: messageID, text: event.prompt.text, time: { created: counter }, metadata: event.metadata,
-      skills: skillText ? [{ id: Skill.ID.make("fixture"), name: Skill.Name.make("fixture"), text: skillText }] : undefined,
+      type: synthetic ? ("synthetic" as const) : ("user" as const),
+      id: messageID,
+      text: event.prompt.text,
+      time: { created: counter },
+      metadata: event.metadata,
+      skills: skillText
+        ? [{ id: Skill.ID.make("fixture"), name: Skill.Name.make("fixture"), text: skillText }]
+        : undefined,
     }
     const messages = history.get(sessionID) ?? []
     messages.push(stored)
@@ -82,17 +120,21 @@ function fixture(config: unknown = {}, experimentalV2 = true) {
         return [{ role: "user", id: message.id, content: [{ type: "text", text: message.summary }] }]
       }
       if (message.type !== "user" && message.type !== "synthetic") return []
-      return [{
-        role: "user",
-        id: message.id,
-        metadata: message.metadata,
-        content: [
-          ...(message.type === "user" ? (message.skills ?? []).flatMap(({ text }) =>
-            text === undefined ? [] : [{ type: "text" as const, text }],
-          ) : []),
-          { type: "text", text: message.text },
-        ],
-      }]
+      return [
+        {
+          role: "user",
+          id: message.id,
+          metadata: message.metadata,
+          content: [
+            ...(message.type === "user"
+              ? (message.skills ?? []).flatMap(({ text }) =>
+                  text === undefined ? [] : [{ type: "text" as const, text }],
+                )
+              : []),
+            { type: "text", text: message.text },
+          ],
+        },
+      ]
     })
     return { sessionID, agent: Agent.ID.make(agent), model, system: [], messages, options: {}, tools: {} }
   }
@@ -110,9 +152,12 @@ function fixture(config: unknown = {}, experimentalV2 = true) {
     history.set(sessionA, [...stored, { ...checkpoint, status: "running", summary: "" }])
     const event = draft(sessionA, gpt, agent)
     await hooks.dispatch("compaction", event)
-    history.set(sessionA, status === "completed"
-      ? [{ ...checkpoint, status, summary: "Fixture checkpoint", model: gpt, native: native && { messages: native } }]
-      : [...stored, { ...checkpoint, status, error: { type: "compaction.failed", message: "Fixture failure" } }])
+    history.set(
+      sessionA,
+      status === "completed"
+        ? [{ ...checkpoint, status, summary: "Fixture checkpoint", model: gpt, native: native && { messages: native } }]
+        : [...stored, { ...checkpoint, status, error: { type: "compaction.failed", message: "Fixture failure" } }],
+    )
     return event
   }
 
@@ -129,19 +174,31 @@ function fixture(config: unknown = {}, experimentalV2 = true) {
     })
   }
 
-  return { context, admit, request, settle, compact, history, holdReads: (until: Promise<void>) => { hold = until } }
+  return {
+    context,
+    admit,
+    request,
+    settle,
+    compact,
+    history,
+    holdReads: (until: Promise<void>) => {
+      hold = until
+    },
+  }
 }
 
 function userParts(event: SessionContext) {
-  return event.messages.filter(({ role }) => role === "user").map(({ content }) =>
-    content.flatMap((part) => part.type === "text" ? [part.text] : []),
-  )
+  return event.messages
+    .filter(({ role }) => role === "user")
+    .map(({ content }) => content.flatMap((part) => (part.type === "text" ? [part.text] : [])))
 }
 
 test("renders the shared GPT ultrawork and Team Mode bytes without changing admissions", async () => {
   const host = fixture()
   const cleanup = await opencodeV2Server.setup(host.context)
-  onTestFinished(async () => { await cleanup?.() })
+  onTestFinished(async () => {
+    await cleanup?.()
+  })
   const text = 'Please "ulw" and use team mode.'
   const admitted = await host.admit(text, { metadata: { fixture: "preserved" } })
   const expected = [[guidance(text, `${ULTRAWORK_GPT_PROMPT}\n\n${TEAM_MODE_PROMPT}`)]]
@@ -156,14 +213,14 @@ test("renders the shared GPT ultrawork and Team Mode bytes without changing admi
 test("expands Team Mode when a preceding stock skill attachment quotes the exact guidance", async () => {
   const host = fixture()
   const cleanup = await opencodeV2Server.setup(host.context)
-  onTestFinished(async () => { await cleanup?.() })
+  onTestFinished(async () => {
+    await cleanup?.()
+  })
   const text = "Use team mode for the fixture"
   const skillText = `Loaded stock skill content quotes:\n${TEAM_MODE_PROMPT}`
   await host.admit(text, { skillText })
 
-  expect(userParts(await host.request())).toEqual([
-    [skillText, guidance(text, TEAM_MODE_PROMPT)],
-  ])
+  expect(userParts(await host.request())).toEqual([[skillText, guidance(text, TEAM_MODE_PROMPT)]])
 })
 
 test("keeps ultrawork guidance when an earlier context hook rewrites the human prompt", async () => {
@@ -178,7 +235,9 @@ test("keeps ultrawork guidance when an earlier context hook rewrites the human p
   })
   onTestFinished(() => rewrite.dispose())
   const cleanup = await opencodeV2Server.setup(host.context)
-  onTestFinished(async () => { await cleanup?.() })
+  onTestFinished(async () => {
+    await cleanup?.()
+  })
 
   const text = "ulw on the fixture"
   const admitted = await host.admit(text)
@@ -196,7 +255,9 @@ test("keeps ultrawork guidance when an earlier context hook rewrites the human p
 test("keeps a Plan turn ineligible for ultrawork after switching the same session to Build", async () => {
   const host = fixture()
   const cleanup = await opencodeV2Server.setup(host.context)
-  onTestFinished(async () => { await cleanup?.() })
+  onTestFinished(async () => {
+    await cleanup?.()
+  })
   const text = "ulw on the fixture"
   await host.admit(text)
   expect(userParts(await host.request(sessionA, gpt, "plan"))).toEqual([[text]])
@@ -225,7 +286,9 @@ test("restores ultrawork from the saved user message after cleanup and setup wit
   expect(userParts(await host.request())).toEqual([["ulw on the fixture"], ["Continue the fixture"]])
 
   const restarted = await opencodeV2Server.setup(host.context)
-  onTestFinished(async () => { await restarted?.() })
+  onTestFinished(async () => {
+    await restarted?.()
+  })
   await host.admit("Resume after restart")
   await host.admit("A different session", { sessionID: sessionB })
   expect(userParts(await host.request())).toEqual([...expected, ["Resume after restart", active]])
@@ -235,13 +298,24 @@ test("restores ultrawork from the saved user message after cleanup and setup wit
 test("ignores synthetic, internal, code and slash text when restoring keyword state", async () => {
   const host = fixture()
   const cleanup = await opencodeV2Server.setup(host.context)
-  onTestFinished(async () => { await cleanup?.() })
+  onTestFinished(async () => {
+    await cleanup?.()
+  })
   const activation = await host.admit("ultrawork and team mode", { sessionID: sessionB })
-  const copiedMetadata = Object.fromEntries(Object.entries(activation.metadata ?? {}).map(([key, value]) =>
-    [key, { ...(value as object), sessionID: sessionA, messageID: "msg_2" }],
-  ))
-  const ignored = ["ulw team mode", "<!-- OMO_INTERNAL_INITIATOR --> ulw", "`ulw` and ```\nteam mode\n```",
-    "/command ulw", "<system-reminder>ulw</system-reminder>", "ulw-research, search and analyze"]
+  const copiedMetadata = Object.fromEntries(
+    Object.entries(activation.metadata ?? {}).map(([key, value]) => [
+      key,
+      { ...(value as object), sessionID: sessionA, messageID: "msg_2" },
+    ]),
+  )
+  const ignored = [
+    "ulw team mode",
+    "<!-- OMO_INTERNAL_INITIATOR --> ulw",
+    "`ulw` and ```\nteam mode\n```",
+    "/command ulw",
+    "<system-reminder>ulw</system-reminder>",
+    "ulw-research, search and analyze",
+  ]
   await host.admit(ignored[0], { synthetic: true, metadata: copiedMetadata })
   for (const text of ignored.slice(1)) await host.admit(text)
   expect(userParts(await host.request())).toEqual(ignored.map((text) => [text]))
@@ -250,20 +324,56 @@ test("ignores synthetic, internal, code and slash text when restoring keyword st
 test("uses the resolved model, and a literal stop prompt ends explicit carry-forward", async () => {
   const host = fixture()
   const cleanup = await opencodeV2Server.setup(host.context)
-  onTestFinished(async () => { await cleanup?.() })
+  onTestFinished(async () => {
+    await cleanup?.()
+  })
   await host.admit("ultrawork on the fixture")
   await host.admit("/stop-continuation")
   await host.admit("Continue without the mode")
   const gemini = Model.Ref.parse(`${Provider.ID.google}/gemini-3-pro`)
   expect(userParts(await host.request(sessionA, gemini))).toEqual([
-    [guidance("ultrawork on the fixture", ULTRAWORK_GEMINI_PROMPT)], ["/stop-continuation"], ["Continue without the mode"],
+    [guidance("ultrawork on the fixture", ULTRAWORK_GEMINI_PROMPT)],
+    ["/stop-continuation"],
+    ["Continue without the mode"],
   ])
+})
+
+test("clears keyword captures on a literal stop prompt and keeps the prompt raw", async () => {
+  const host = fixture()
+  const cleanup = await opencodeV2Server.setup(host.context)
+  onTestFinished(async () => {
+    await cleanup?.()
+  })
+  await host.admit("ulw for this fixture")
+  host.settle("sisyphus")
+  await host.compact("completed")
+  expect((await host.request()).system).toHaveLength(1)
+
+  const stop = await host.admit("/stop-continuation")
+  expect(stop.text).toBe("/stop-continuation")
+  host.history.set(
+    sessionA,
+    (host.history.get(sessionA) ?? []).filter(
+      (message) => !(message.type === "user" && message.text === "/stop-continuation"),
+    ),
+  )
+  const request = await host.request()
+  expect(request.system).toEqual([])
+  expect(userParts(request).at(-1)).toEqual(["Fixture checkpoint"])
+  expect(userParts(request).flat()).not.toContain(active)
+
+  await host.admit("Continue normally")
+  expect(userParts(await host.request()).at(-1)).toEqual(["Continue normally"])
+  await host.admit("ulw again")
+  expect(userParts(await host.request()).at(-1)).toEqual([guidance("ulw again", ULTRAWORK_GPT_PROMPT)])
 })
 
 test("restores full guidance only in primary requests after the summary checkpoint replaces the activation", async () => {
   const host = fixture()
   const cleanup = await opencodeV2Server.setup(host.context)
-  onTestFinished(async () => { await cleanup?.() })
+  onTestFinished(async () => {
+    await cleanup?.()
+  })
   const activation = await host.admit("ulw for this fixture")
   host.settle("sisyphus")
   const compaction = await host.compact("completed")
@@ -285,13 +395,15 @@ test("restores full guidance only in primary requests after the summary checkpoi
 test("retains a completed capture when a later compaction omits its summary and fails", async () => {
   const host = fixture()
   const omitPrevious = await host.context.session.hook("compaction", (event) => {
-    event.messages = event.messages.filter(({ content }) =>
-      !content.some((part) => part.type === "text" && part.text === "Fixture checkpoint"),
+    event.messages = event.messages.filter(
+      ({ content }) => !content.some((part) => part.type === "text" && part.text === "Fixture checkpoint"),
     )
   })
   onTestFinished(() => omitPrevious.dispose())
   const cleanup = await opencodeV2Server.setup(host.context)
-  onTestFinished(async () => { await cleanup?.() })
+  onTestFinished(async () => {
+    await cleanup?.()
+  })
   await host.admit("ulw for this fixture")
   host.settle("sisyphus")
   await host.compact("completed")
@@ -313,47 +425,64 @@ test("retains a completed capture when a later compaction omits its summary and 
 test.each([
   { label: "the stored checkpoint", parts: [{ id: "cmp_saved", encrypted: "saved-opaque-state" }], restores: true },
   { label: "another checkpoint ID", parts: [{ id: "cmp_other", encrypted: "saved-opaque-state" }], restores: false },
-  { label: "replacement ciphertext under the same ID", parts: [{ id: "cmp_saved", encrypted: "other-opaque-state" }], restores: false },
-  { label: "a later checkpoint after the stored one", parts: [
-    { id: "cmp_saved", encrypted: "saved-opaque-state" },
-    { id: "cmp_other", encrypted: "other-opaque-state" },
-  ], restores: false },
+  {
+    label: "replacement ciphertext under the same ID",
+    parts: [{ id: "cmp_saved", encrypted: "other-opaque-state" }],
+    restores: false,
+  },
+  {
+    label: "a later checkpoint after the stored one",
+    parts: [
+      { id: "cmp_saved", encrypted: "saved-opaque-state" },
+      { id: "cmp_other", encrypted: "other-opaque-state" },
+    ],
+    restores: false,
+  },
 ])("validates the provider-native request window with $label", async ({ parts, restores }) => {
   const host = fixture()
   const replaceCheckpoint = await host.context.session.hook("context", (event) => {
-    event.messages = event.messages.map((message) => message.role === "assistant"
-      ? { ...message, content: parts.map((part) => ({ type: "compaction", provider: Provider.ID.openai, ...part })) }
-      : message)
+    event.messages = event.messages.map((message) =>
+      message.role === "assistant"
+        ? { ...message, content: parts.map((part) => ({ type: "compaction", provider: Provider.ID.openai, ...part })) }
+        : message,
+    )
   })
   onTestFinished(() => replaceCheckpoint.dispose())
   const cleanup = await opencodeV2Server.setup(host.context)
-  onTestFinished(async () => { await cleanup?.() })
+  onTestFinished(async () => {
+    await cleanup?.()
+  })
   await host.admit("ulw for this fixture")
   host.settle("sisyphus")
-  await host.compact("completed", "sisyphus", [{
-    role: "assistant",
-    content: [{ type: "compaction", provider: Provider.ID.openai, id: "cmp_saved", encrypted: "saved-opaque-state" }],
-  }])
+  await host.compact("completed", "sisyphus", [
+    {
+      role: "assistant",
+      content: [{ type: "compaction", provider: Provider.ID.openai, id: "cmp_saved", encrypted: "saved-opaque-state" }],
+    },
+  ])
   await host.admit("Continue after provider-native compaction")
 
   const request = await host.request()
   expect(request.system).toHaveLength(restores ? 1 : 0)
-  expect(userParts(request)).toEqual([restores
-    ? ["Continue after provider-native compaction", active]
-    : ["Continue after provider-native compaction"]])
+  expect(userParts(request)).toEqual([
+    restores ? ["Continue after provider-native compaction", active] : ["Continue after provider-native compaction"],
+  ])
 })
 
 test("requires a matching completed checkpoint and keeps literal stops across compaction", async () => {
   const host = fixture()
   const cleanup = await opencodeV2Server.setup(host.context)
-  onTestFinished(async () => { await cleanup?.() })
+  onTestFinished(async () => {
+    await cleanup?.()
+  })
   const activation = await host.admit("ulw for this fixture")
   host.settle("sisyphus")
   await host.compact("failed")
   await host.admit("Continue after failed compaction")
   expect((await host.request()).system).toEqual([])
   expect(userParts(await host.request())).toEqual([
-    [guidance(activation.text, ULTRAWORK_GPT_PROMPT)], ["Continue after failed compaction", active],
+    [guidance(activation.text, ULTRAWORK_GPT_PROMPT)],
+    ["Continue after failed compaction", active],
   ])
   await host.compact("completed")
   await host.admit("Continue while active")
@@ -378,7 +507,9 @@ test("requires a matching completed checkpoint and keeps literal stops across co
 test("does not restore a copied checkpoint or a checkpoint outside the stored window", async () => {
   const host = fixture()
   const cleanup = await opencodeV2Server.setup(host.context)
-  onTestFinished(async () => { await cleanup?.() })
+  onTestFinished(async () => {
+    await cleanup?.()
+  })
   await host.admit("ulw for this fixture")
   host.settle("sisyphus")
   await host.compact("completed")
@@ -402,11 +533,16 @@ test("keeps a held request unchanged when the keyword configuration is reloaded 
   const oldRequest = host.request()
   try {
     await cleanup?.()
-    writeFileSync(join(host.context.location.directory, ".omo", "omo.json"), JSON.stringify({
-      "[opencode]": { disabled_hooks: ["keyword-detector"] },
-    }))
+    writeFileSync(
+      join(host.context.location.directory, ".omo", "omo.json"),
+      JSON.stringify({
+        "[opencode]": { disabled_hooks: ["keyword-detector"] },
+      }),
+    )
     const reloaded = await opencodeV2Server.setup(host.context)
-    onTestFinished(async () => { await reloaded?.() })
+    onTestFinished(async () => {
+      await reloaded?.()
+    })
   } finally {
     held.resolve()
   }
@@ -418,7 +554,9 @@ test("keeps a held request unchanged when the keyword configuration is reloaded 
 test("adds configured default ultrawork to the request system without editing the user message", async () => {
   const host = fixture({ "[opencode]": { default_mode: { ultrawork: true } } })
   const cleanup = await opencodeV2Server.setup(host.context)
-  onTestFinished(async () => { await cleanup?.() })
+  onTestFinished(async () => {
+    await cleanup?.()
+  })
   await host.admit("A plain turn")
   const event = await host.request()
   expect(userParts(event)).toEqual([["A plain turn"]])
@@ -434,7 +572,9 @@ test.each([
 ])("honors the preview admission policy: $label", async ({ config, team, preview }) => {
   const host = fixture({ "[opencode]": config }, preview)
   const cleanup = await opencodeV2Server.setup(host.context)
-  onTestFinished(async () => { await cleanup?.() })
+  onTestFinished(async () => {
+    await cleanup?.()
+  })
   const text = "ulw and team mode"
   await host.admit(text)
   await host.admit("Continue")
@@ -448,10 +588,14 @@ test("disposes the prompt hook if context registration fails", async () => {
     if (name === "context") throw failure
     return host.context.session.hook(name, handler)
   }
-  const setup = Promise.resolve(opencodeV2Server.setup({
-    ...host.context,
-    session: { ...host.context.session, hook },
-  })).then(async (cleanup) => { await cleanup?.() })
+  const setup = Promise.resolve(
+    opencodeV2Server.setup({
+      ...host.context,
+      session: { ...host.context.session, hook },
+    }),
+  ).then(async (cleanup) => {
+    await cleanup?.()
+  })
 
   await expect(setup).rejects.toBe(failure)
   expect((await host.admit("ulw")).metadata).toBeUndefined()

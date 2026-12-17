@@ -46,6 +46,7 @@ import { registerSessionTools } from "./session-tools"
 import { registerSideParentContext } from "./side-parent-context"
 import { registerSkillTool } from "./skill-tool"
 import { OPENCODE_V2_NOTICE_MESSAGE } from "./startup-notice"
+import { registerStopContinuation } from "./stop-continuation"
 import { registerTaskReminder } from "./task-reminder"
 import { registerTaskTools } from "./task-tools"
 import { registerTeamInjectors } from "./team-injectors"
@@ -68,6 +69,7 @@ export const opencodeV2Server = Plugin.define({
 
     const { config, valid } = readRosterConfig(context.location.directory)
     const hookConfig = valid ? config : undefined
+    const continuationStopState = createContinuationStopState()
     const prometheusMdOnlyGuardActive =
       hookConfig !== undefined &&
       !hookConfig.disabled_hooks?.includes("prometheus-md-only") &&
@@ -124,10 +126,8 @@ export const opencodeV2Server = Plugin.define({
       if (cleanupContextWindowRecovery) cleanups.push(cleanupContextWindowRecovery)
       pushCleanup(cleanups, await registerContextInjection(context, hookConfig))
       pushCleanup(cleanups, await registerClaudeCodeHooks(context, hookConfig))
-      const cleanupSideParentContext = await registerSideParentContext(context, hookConfig)
-      if (cleanupSideParentContext) cleanups.push(cleanupSideParentContext)
-      const cleanupMessageHistory = await registerMessageHistoryValidation(context, hookConfig)
-      if (cleanupMessageHistory) cleanups.push(cleanupMessageHistory)
+      pushCleanup(cleanups, await registerSideParentContext(context, hookConfig))
+      pushCleanup(cleanups, await registerMessageHistoryValidation(context, hookConfig))
       const cleanupContextWindowPruning = await registerContextWindowPruning(context, hookConfig)
       if (cleanupContextWindowPruning) cleanups.push(cleanupContextWindowPruning)
       const cleanupSearch = await registerSearchCompatibility(context, hookConfig)
@@ -137,6 +137,7 @@ export const opencodeV2Server = Plugin.define({
       const cleanupMcp = await registerMcpDefaults(context, hookConfig)
       if (cleanupMcp) cleanups.push(cleanupMcp)
       pushCleanup(cleanups, await registerGoalTools(context, hookConfig))
+      pushCleanup(cleanups, await registerStopContinuation(context, hookConfig, { continuationStopState }))
       pushCleanup(cleanups, await registerGoalContinuation(context, hookConfig))
       pushCleanup(cleanups, await registerGoalUsage(context, hookConfig))
       pushCleanup(cleanups, await registerGoalCommand(context, hookConfig))
@@ -163,7 +164,6 @@ export const opencodeV2Server = Plugin.define({
       pushCleanup(cleanups, await registerOpenClaw(context, hookConfig))
       const cleanupLookAt = await registerLookAtTool(context, hookConfig)
       if (cleanupLookAt) cleanups.push(cleanupLookAt)
-      const continuationStopState = createContinuationStopState()
       const cleanupTodoContinuation = await registerTodoContinuation(context, hookConfig, continuationStopState)
       if (cleanupTodoContinuation) cleanups.push(cleanupTodoContinuation)
       const cleanupAutoSlashCommand = await registerAutoSlashCommand(context, hookConfig)
